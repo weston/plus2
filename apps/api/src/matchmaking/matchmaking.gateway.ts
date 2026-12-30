@@ -850,7 +850,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     // Record move in database (convert tMs to clientTs for backward
     // compatibility) WITHOUT blocking the relay — a database round-trip per
     // move (RDS in production) must not sit in the opponent's latency path.
-    // recordMove's per-(match,round,player) lock keeps writes ordered, and
+    // recordMove's per-match lock keeps writes ordered, and
     // this handler's synchronous section keeps the relays ordered.
     const clientTs = solveStartServerMs ? solveStartServerMs + data.tMs : serverTs;
     this.matchesService
@@ -2264,6 +2264,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
 
     // Create solve record with scramble
     const solve = await this.matchesService.startRound(matchId, matchState.currentRound);
+    if (!solve || this.activeMatches.get(matchId) !== matchState) return;
 
     const serverNow = Date.now();
     const inspectionStartsAt = serverNow + 500; // 500ms buffer for network latency

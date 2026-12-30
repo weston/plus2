@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useCallback, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
+import { refreshGlobalRating } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import type { PuzzleSize, LeagueTier, MoveRecord } from '@plus2/shared';
 
@@ -105,7 +106,6 @@ export function useGhostRaceSocket() {
   // must survive it; tearing it down would make the server record an abandon
   // (a ranked ghost-race loss).
   const isAuthed = useAuthStore((s) => !!s.accessToken);
-  const updateUser = useAuthStore((s) => s.updateUser);
 
   const [state, setState] = useState<GhostRaceState>(initialState);
 
@@ -269,7 +269,7 @@ export function useGhostRaceSocket() {
         newMmr: data.newMmr,
         newLeague: data.newLeague,
       }));
-      updateUser({ mmr: data.newMmr, league: data.newLeague });
+      void refreshGlobalRating();
     });
 
     // End of the ranked hierarchy: no human, no unseen ghost — the player
@@ -292,7 +292,7 @@ export function useGhostRaceSocket() {
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [isAuthed, updateUser]);
+  }, [isAuthed]);
 
   // Actions
   const startRace = useCallback((size: PuzzleSize, opponentId?: string) => {

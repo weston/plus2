@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { isUniqueViolation, writeTransaction } from '../database/write';
-import { In, Repository } from 'typeorm';
+import { EntityManager, In, Repository } from 'typeorm';
 import { User } from './user.entity';
 import { UserPuzzleStats } from './user-puzzle-stats.entity';
 import { Match } from '../matches/match.entity';
@@ -135,20 +135,28 @@ export class UsersService {
     return this.findById(userId);
   }
 
-  async getPuzzleStats(userId: string, puzzleSize: PuzzleSize): Promise<UserPuzzleStats> {
-    let stats = await this.statsRepository.findOne({
-      where: { userId, puzzleSize },
-    });
-    if (!stats) {
-      // Auto-create stats for users who don't have them yet
-      stats = this.statsRepository.create({
-        userId,
-        puzzleSize,
-        league: getLeagueFromRating(STARTING_MMR),
+  async getPuzzleStats(
+    userId: string, puzzleSize: PuzzleSize, tx: EntityManager = this.statsRepository.manager,
+  ): Promise<UserPuzzleStats> {
+    const stats = tx.getRepository(UserPuzzleStats);
+    const where = { userId, puzzleSize };
+    const existing = await stats.findOneBy(where);
+    if (existing) return existing;
+    // Two tabs can be the first to play this puzzle.
+    await stats.createQueryBuilder().insert()
+      .values({ ...where, league: getLeagueFromRating(STARTING_MMR) }).orIgnore().execute();
+    return stats.findOneByOrFail(where);
+  }
+
+  // Lock both accounts in a consistent order before changing per-puzzle or
+  // global stats. This also serializes results across different puzzle sizes.
+  async lockStats(tx: EntityManager, ...userIds: string[]) {
+    if (tx.connection.options.type === 'postgres') {
+      await tx.find(User, {
+        where: { id: In(userIds) }, select: { id: true },
+        order: { id: 'ASC' }, lock: { mode: 'pessimistic_write' },
       });
-      await this.statsRepository.save(stats);
     }
-    return stats;
   }
 
   async updateRatingAfterMatch(
@@ -156,8 +164,9 @@ export class UsersService {
     puzzleSize: PuzzleSize,
     opponentMmr: number,
     won: boolean,
+    tx: EntityManager = this.statsRepository.manager,
   ): Promise<{ mmrBefore: number; mmrAfter: number; league: string }> {
-    const stats = await this.getPuzzleStats(userId, puzzleSize);
+    const stats = await this.getPuzzleStats(userId, puzzleSize, tx);
     const mmrBefore = stats.mmr;
 
     // Calculate rating change
@@ -189,16 +198,18 @@ export class UsersService {
     // which has the correct solvesCompleted count. They are intentionally not
     // recomputed here (doing so divided by a stale/zero count, yielding NaN).
 
-    await this.statsRepository.save(stats);
+    await tx.save(stats);
 
     // Update user's global MMR (use highest puzzle MMR)
-    await this.updateGlobalMmr(userId);
+    await this.updateGlobalMmr(userId, tx);
 
     return { mmrBefore, mmrAfter, league: newLeague };
   }
 
-  async incrementSolveStats(userId: string, puzzleSize: PuzzleSize, won: boolean, timeMs: number) {
-    const stats = await this.getPuzzleStats(userId, puzzleSize);
+  async incrementSolveStats(userId: string, puzzleSize: PuzzleSize, won: boolean, timeMs: number,
+    tx: EntityManager = this.statsRepository.manager,
+  ) {
+    const stats = await this.getPuzzleStats(userId, puzzleSize, tx);
     stats.solvesCompleted += 1;
     if (won) stats.solvesWon += 1;
 
@@ -215,7 +226,7 @@ export class UsersService {
       );
     }
 
-    await this.statsRepository.save(stats);
+    await tx.save(stats);
   }
 
   /**
@@ -226,8 +237,9 @@ export class UsersService {
     puzzleSize: PuzzleSize,
     newMmr: number,
     won: boolean,
+    tx: EntityManager = this.statsRepository.manager,
   ): Promise<void> {
-    const stats = await this.getPuzzleStats(userId, puzzleSize);
+    const stats = await this.getPuzzleStats(userId, puzzleSize, tx);
     const newLeague = getLeagueFromRating(newMmr);
 
     stats.mmr = newMmr;
@@ -243,19 +255,19 @@ export class UsersService {
       }
     }
 
-    await this.statsRepository.save(stats);
-    await this.updateGlobalMmr(userId);
+    await tx.save(stats);
+    await this.updateGlobalMmr(userId, tx);
   }
 
-  private async updateGlobalMmr(userId: string) {
-    const allStats = await this.statsRepository.find({ where: { userId } });
+  private async updateGlobalMmr(userId: string, tx: EntityManager = this.statsRepository.manager) {
+    const allStats = await tx.find(UserPuzzleStats, { where: { userId } });
     if (allStats.length === 0) return; // no per-puzzle stats yet; nothing to roll up
     const played = allStats.filter((s) => s.gamesPlayed > 0);
     if (!played.length) return;
     const maxMmr = Math.max(...played.map((s) => s.mmr));
     const globalLeague = getLeagueFromRating(maxMmr);
 
-    await this.userRepository.update(userId, {
+    await tx.update(User, userId, {
       mmr: maxMmr,
       league: globalLeague,
     });
@@ -404,7 +416,12 @@ export class UsersService {
     const soloSolves = await this.soloSolveRepository
       .createQueryBuilder('solve')
       .innerJoin(SoloSession, 'session', 'session.id = solve.sessionId')
+      // A live match also creates one replay per participant. The set ID is
+      // shared with other racers, so only exclude the actual participants.
+      .leftJoin(Match, 'live',
+        'live.scrambleSetId = session.scrambleSetId AND (live.player1Id = session.userId OR live.player2Id = session.userId)')
       .where('session.userId = :userId', { userId })
+      .andWhere('live.id IS NULL')
       .andWhere('session.puzzleSize = :puzzleSize', { puzzleSize })
       .andWhere("solve.status = 'completed'")
       .andWhere('solve.timeMs IS NOT NULL')

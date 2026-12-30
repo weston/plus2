@@ -31,14 +31,14 @@ interface MatchHistoryItem {
   player2: { id: string; username: string };
   player1Score: number;
   player2Score: number;
-  player1MmrBefore: number;
-  player1MmrAfter: number;
-  player2MmrBefore: number;
-  player2MmrAfter: number;
-  winnerId: string;
+  player1MmrBefore: number | null;
+  player1MmrAfter: number | null;
+  player2MmrBefore: number | null;
+  player2MmrAfter: number | null;
+  winnerId: string | null;
   status: string;
   createdAt: string;
-  endedAt: string;
+  endedAt: string | null;
 }
 
 interface GhostRaceHistoryItem {
@@ -773,21 +773,24 @@ export default function ProfilePage() {
                   const opponent = isPlayer1 ? item.player2 : item.player1;
                   const myScore = isPlayer1 ? item.player1Score : item.player2Score;
                   const oppScore = isPlayer1 ? item.player2Score : item.player1Score;
-                  const won = item.winnerId === profile.id;
+                  const settled = (item.status === 'completed' || item.status === 'forfeited') && !!item.winnerId;
+                  const won = settled && item.winnerId === profile.id;
+                  const label = settled ? (won ? 'W' : 'L') : item.status === 'abandoned' ? 'Abandoned'
+                    : item.status === 'in_progress' ? 'In progress' : 'Pending';
                   const mmrBefore = isPlayer1 ? item.player1MmrBefore : item.player2MmrBefore;
                   const mmrAfter = isPlayer1 ? item.player1MmrAfter : item.player2MmrAfter;
-                  const mmrDelta = mmrAfter - mmrBefore;
+                  const mmrDelta = settled && mmrAfter != null && mmrBefore != null ? mmrAfter - mmrBefore : null;
 
                   return (
                     <div
                       key={item.id}
-                      className={`flex items-center justify-between p-3 rounded-lg ${
-                        won ? 'bg-green-900/20 border border-green-800/30' : 'bg-red-900/20 border border-red-800/30'
+                      className={`flex flex-wrap gap-2 items-center justify-between p-3 rounded-lg ${
+                        !settled ? 'bg-gray-800/60' : won ? 'bg-green-900/20 border border-green-800/30' : 'bg-red-900/20 border border-red-800/30'
                       }`}
                     >
                       <div className="flex items-center gap-3">
-                        <span className={`font-bold ${won ? 'text-green-500' : 'text-red-500'}`}>
-                          {won ? 'W' : 'L'}
+                        <span className={`font-bold ${!settled ? 'text-gray-300' : won ? 'text-green-500' : 'text-red-500'}`}>
+                          {label}
                         </span>
                         <span className="text-gray-400 text-sm">{item.puzzleSize}</span>
                         <span>vs</span>
@@ -803,18 +806,20 @@ export default function ProfilePage() {
                         <span className="font-mono">
                           {myScore} - {oppScore}
                         </span>
-                        <span className={`font-mono ${mmrDelta >= 0 ? 'text-green-500' : 'text-red-500'}`}>
-                          {mmrDelta >= 0 ? '+' : ''}{mmrDelta}
-                        </span>
+                        {mmrDelta != null && (
+                          <span className={`font-mono ${mmrDelta >= 0 ? 'text-green-500' : 'text-red-500'}`}>
+                            {mmrDelta >= 0 ? '+' : ''}{mmrDelta}
+                          </span>
+                        )}
                         <span className="text-gray-500 text-sm">
                           {formatDate(item.endedAt || item.createdAt)}
                         </span>
-                        <Link
+                        {settled && <Link
                           href={`/match/${item.id}/replay`}
                           className="text-blue-500 hover:text-blue-400 text-sm"
                         >
                           View
-                        </Link>
+                        </Link>}
                       </div>
                     </div>
                   );

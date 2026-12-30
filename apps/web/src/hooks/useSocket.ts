@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect } from 'react';
 import { io, Socket } from 'socket.io-client';
+import { refreshGlobalRating } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { useGameStore } from '@/stores/game';
 import { useChallengeStore } from '@/stores/challenge';
@@ -336,10 +337,10 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
       data.winner,
       data.mmrDelta,
       data.newMmr,
-      data.newLeague
+      data.newLeague,
+      data.finalScores,
     );
-    // Update the auth store with new MMR and league
-    useAuthStore.getState().updateUser({ mmr: data.newMmr, league: data.newLeague });
+    void refreshGlobalRating();
   });
 
   socket.on('opponent_disconnect', () => {});

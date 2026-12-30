@@ -230,14 +230,14 @@ export const usersApi = {
         player2: { id: string; username: string };
         player1Score: number;
         player2Score: number;
-        player1MmrBefore: number;
-        player1MmrAfter: number;
-        player2MmrBefore: number;
-        player2MmrAfter: number;
-        winnerId: string;
+        player1MmrBefore: number | null;
+        player1MmrAfter: number | null;
+        player2MmrBefore: number | null;
+        player2MmrAfter: number | null;
+        winnerId: string | null;
         status: string;
         createdAt: string;
-        endedAt: string;
+        endedAt: string | null;
       }>;
       total: number;
     }>(`/users/${userId}/matches?page=${page}`),
@@ -487,3 +487,21 @@ export const matchesApi = {
       pageSize: number;
     }>(`/matches/ghost-races?page=${page}`, { token }),
 };
+
+// A result event reports a single puzzle's rating. The account summary uses
+// the highest played event and may be different.
+let ratingRequest = 0;
+export async function refreshGlobalRating() {
+  const { user, accessToken } = useAuthStore.getState();
+  if (!user || !accessToken) return;
+  const requestId = ++ratingRequest;
+  try {
+    const profile = await usersApi.getMe(accessToken);
+    const auth = useAuthStore.getState();
+    if (requestId === ratingRequest && profile.id === user.id && auth.user?.id === user.id) {
+      auth.updateUser({ mmr: profile.mmr, league: profile.league as typeof user.league });
+    }
+  } catch {
+    // Keep the last verified account rating if the summary is unavailable.
+  }
+}

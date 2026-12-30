@@ -111,7 +111,7 @@ interface GameState {
   setOpponentStarted: (clientTs: number) => void;
   setOpponentMoveTs: (clientTs: number) => void;
   setRoundResult: (winner: 'you' | 'opponent' | 'draw', scores: { you: number; opponent: number }) => void;
-  setMatchComplete: (winner: 'you' | 'opponent', mmrDelta: number, newMmr: number, newLeague: LeagueTier) => void;
+  setMatchComplete: (winner: 'you' | 'opponent', mmrDelta: number, newMmr: number, newLeague: LeagueTier, scores: { you: number; opponent: number }) => void;
   reset: () => void;
 
   // Clock sync actions
@@ -333,8 +333,10 @@ export const useGameStore = create<GameState>((set, get) => {
       opponentScore: scores.opponent,
     }),
 
-  setMatchComplete: (matchWinner, mmrDelta, newMmr, newLeague) =>
+  setMatchComplete: (matchWinner, mmrDelta, newMmr, newLeague, scores) =>
     set({
+      myScore: scores.you,
+      opponentScore: scores.opponent,
       phase: 'match_complete',
       matchWinner,
       mmrDelta,

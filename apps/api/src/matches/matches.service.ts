@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { EntityManager, Repository } from 'typeorm';
+import { writeTransaction } from '../database/write';
 import { v4 as uuidv4 } from 'uuid';
 import { Match } from './match.entity';
 import { Solve } from './solve.entity';
@@ -11,8 +12,11 @@ import {
   WINS_NEEDED,
   BEST_OF,
   generateScramble,
-  getLeagueFromRating,
+  SolveStatus,
 } from '@plus2/shared';
+
+const terminal = (status: SolveStatus) => status === 'completed' || status === 'dnf';
+const isTurn = ({ move }: MoveRecord) => !/^[xyz]/.test(move);
 
 @Injectable()
 export class MatchesService {
@@ -113,468 +117,188 @@ export class MatchesService {
     return match;
   }
 
-  async startRound(matchId: string, roundNumber: number): Promise<Solve> {
-    const match = await this.getMatch(matchId);
-
-    const scramble = generateScramble(match.puzzleSize);
-
-    const solve = this.solveRepository.create({
-      matchId,
-      roundNumber,
-      scramble,
-      p1Status: 'inspecting',
-      p2Status: 'inspecting',
-      p1InspectionStartAt: new Date(),
-      p2InspectionStartAt: new Date(),
-    });
-
-    return this.solveRepository.save(solve);
+  // Enqueue before ANY reads. A completion must wait for all earlier moves,
+  // and a forfeit must see the complete round, score and stats together.
+  private write<T>(matchId: string, fn: (tx: EntityManager, match: Match) => Promise<T>): Promise<T> {
+    return this.withLock(matchId, () => writeTransaction(this.matchRepository.manager, async tx => {
+      const match = await tx.findOne(Match, {
+        where: { id: matchId },
+        lock: tx.connection.options.type === 'postgres' ? { mode: 'pessimistic_write' } : undefined,
+      });
+      if (!match) throw new NotFoundException('Match not found');
+      return fn(tx, match);
+    }));
   }
 
-  async recordMove(
-    matchId: string,
-    roundNumber: number,
-    userId: string,
-    move: MoveRecord,
-  ): Promise<void> {
-    const match = await this.getMatch(matchId);
-    const isPlayer1 = match.player1Id === userId;
-
-    // Append the move via a serialized read-modify-write. The columns are
-    // `simple-json` (text), so the previous `|| ::jsonb` SQL was invalid on
-    // both sqlite and postgres; the per-(match,round,player) lock keeps rapid
-    // moves from clobbering each other.
-    await this.withLock(`move:${matchId}:${roundNumber}:${isPlayer1 ? 1 : 2}`, async () => {
-      const solve = await this.solveRepository.findOne({
-        where: { matchId, roundNumber },
-      });
-      if (!solve) return;
-
+  async startRound(matchId: string, roundNumber: number) {
+    return this.write(matchId, async (tx, match) => {
+      if (match.status !== 'in_progress') return null;
+      const existing = await tx.findOneBy(Solve, { matchId, roundNumber });
+      if (existing) return existing;
       const now = new Date();
-      if (isPlayer1) {
-        const moves = Array.isArray(solve.p1Moves) ? solve.p1Moves : [];
-        moves.push(move);
-        solve.p1Moves = moves;
-        solve.p1MoveCount = moves.length;
-        solve.p1Status = 'solving';
-        if (!solve.p1SolveStartAt) solve.p1SolveStartAt = now;
-      } else {
-        const moves = Array.isArray(solve.p2Moves) ? solve.p2Moves : [];
-        moves.push(move);
-        solve.p2Moves = moves;
-        solve.p2MoveCount = moves.length;
-        solve.p2Status = 'solving';
-        if (!solve.p2SolveStartAt) solve.p2SolveStartAt = now;
-      }
-      await this.solveRepository.save(solve);
+      return tx.save(tx.create(Solve, {
+        matchId, roundNumber, scramble: generateScramble(match.puzzleSize),
+        p1Status: 'inspecting', p2Status: 'inspecting',
+        p1InspectionStartAt: now, p2InspectionStartAt: now,
+      }));
     });
+  }
+
+  private side(match: Match, userId: string) {
+    if (match.status !== 'in_progress') return null;
+    if (match.player1Id === userId) return 'p1' as const;
+    if (match.player2Id === userId) return 'p2' as const;
+    return null;
+  }
+
+  async recordMove(matchId: string, roundNumber: number, userId: string, move: MoveRecord) {
+    if (!Number.isSafeInteger(move.seq) || move.seq < 0 || !move.move) return;
+    return this.write(matchId, async (tx, match) => {
+      const side = this.side(match, userId);
+      if (!side) return;
+      const solve = await tx.findOneBy(Solve, { matchId, roundNumber });
+      if (!solve || terminal(solve[`${side}Status`])) return;
+      const moves = solve[`${side}Moves`];
+      if (moves.some(m => m.seq === move.seq)) return;
+      moves.push(move);
+      if (moves.length > 1 && moves[moves.length - 2].seq > move.seq) {
+        moves.sort((a, b) => a.seq - b.seq);
+      }
+      // Rotations are needed for replay, but never count as turns or end inspection.
+      if (isTurn(move)) {
+        solve[`${side}MoveCount`]++;
+        solve[`${side}Status`] = 'solving';
+        solve[`${side}SolveStartAt`] ??= new Date(move.serverTs ?? Date.now());
+      }
+      await tx.save(solve);
+    });
+  }
+
+  private async scoreRound(tx: EntityManager, solve: Solve, match: Match) {
+    this.resolveRoundWinner(solve, match);
+    for (const side of ['p1', 'p2'] as const) {
+      const time = solve[`${side}TimeMs`];
+      if (solve[`${side}Status`] === 'completed' && time != null) {
+        await this.usersService.incrementSolveStats(
+          side === 'p1' ? match.player1Id : match.player2Id,
+          match.puzzleSize, solve[`${side}IsWinner`], time, tx,
+        );
+      }
+    }
   }
 
   async recordSolveComplete(
-    matchId: string,
-    roundNumber: number,
-    userId: string,
-    clientTimeMs?: number | null, // Client-calculated time (player is authority of their own time)
-    solvedMoveCount?: number | null, // moves up to the one that solved — trailing accidents are trimmed
-  ): Promise<{
-    timeMs: number;
-    roundComplete: boolean;
-    p1Time: number | null;
-    p2Time: number | null;
-    winner: 'p1' | 'p2' | 'draw' | null;
-    scores: { p1: number; p2: number };
-    matchComplete: boolean;
-  } | null> {
-    // Serialize per match so simultaneous completions (or a completion racing a
-    // DNF) can't both read a stale state and leave the round unresolved.
-    return this.withLock(`round:${matchId}`, async () => {
-      const match = await this.getMatch(matchId);
-      const solve = await this.solveRepository.findOne({
-        where: { matchId, roundNumber },
-      });
+    matchId: string, roundNumber: number, userId: string,
+    clientTimeMs?: number | null, solvedMoveCount?: number | null,
+  ) {
+    return this.finishSide(matchId, roundNumber, userId, false, clientTimeMs, solvedMoveCount);
+  }
 
-      if (!solve) return null;
+  async recordDNF(matchId: string, roundNumber: number, userId: string) {
+    return this.finishSide(matchId, roundNumber, userId, true);
+  }
 
-      const isPlayer1 = match.player1Id === userId;
-
-      // Idempotency: if this player's solve for the round is already terminal,
-      // a duplicate/replayed solve_complete must not re-run resolveRoundWinner
-      // (which does score += 1) or re-award solve stats. Runs under the
-      // round lock, so this is the authoritative dedupe.
-      const callerTerminal = isPlayer1
-        ? solve.p1Status === 'completed' || solve.p1Status === 'dnf'
-        : solve.p2Status === 'completed' || solve.p2Status === 'dnf';
-      if (callerTerminal) return null;
+  private finishSide(
+    matchId: string, roundNumber: number, userId: string, dnf: boolean,
+    clientTimeMs?: number | null, solvedMoveCount?: number | null,
+  ) {
+    return this.write(matchId, async (tx, match) => {
+      const side = this.side(match, userId);
+      if (!side) return null;
+      const solve = await tx.findOneBy(Solve, { matchId, roundNumber });
+      if (!solve || terminal(solve[`${side}Status`])) return null;
 
       const now = new Date();
-
-      // Trim accidental trailing inputs (keys hit right as the solve ended)
-      // so replays and ghost snapshots end at the true finishing state.
-      const trimMoves = (moves: unknown) => {
-        if (
-          solvedMoveCount == null ||
-          !Array.isArray(moves) ||
-          solvedMoveCount < 0 ||
-          solvedMoveCount >= moves.length
-        ) {
-          return null;
-        }
-        return moves.slice(0, solvedMoveCount);
-      };
-
-      if (isPlayer1) {
-        solve.p1Status = 'completed';
-        solve.p1SolveEndAt = now;
-        const trimmed = trimMoves(solve.p1Moves);
-        if (trimmed) {
-          solve.p1Moves = trimmed as typeof solve.p1Moves;
-          solve.p1MoveCount = trimmed.filter((m: { move: string }) => !/^[xyz]/.test(m.move)).length;
-        }
-        // Use client-calculated time if provided, otherwise fall back to server calculation
-        solve.p1TimeMs = clientTimeMs != null
-          ? clientTimeMs
-          : (solve.p1SolveStartAt ? now.getTime() - solve.p1SolveStartAt.getTime() : 0);
-      } else {
-        solve.p2Status = 'completed';
-        solve.p2SolveEndAt = now;
-        const trimmed2 = trimMoves(solve.p2Moves);
-        if (trimmed2) {
-          solve.p2Moves = trimmed2 as typeof solve.p2Moves;
-          solve.p2MoveCount = trimmed2.filter((m: { move: string }) => !/^[xyz]/.test(m.move)).length;
-        }
-        // Use client-calculated time if provided, otherwise fall back to server calculation
-        solve.p2TimeMs = clientTimeMs != null
-          ? clientTimeMs
-          : (solve.p2SolveStartAt ? now.getTime() - solve.p2SolveStartAt.getTime() : 0);
+      const start = solve[`${side}SolveStartAt`];
+      const timeMs = Math.round(clientTimeMs ?? (start ? now.getTime() - start.getTime() : 0));
+      if (!Number.isSafeInteger(timeMs) || timeMs < 1 || timeMs > 2147483647) dnf = true;
+      solve[`${side}Status`] = dnf ? 'dnf' : 'completed';
+      solve[`${side}SolveEndAt`] = now;
+      solve[`${side}TimeMs`] = dnf ? null : timeMs;
+      if (!dnf && solvedMoveCount != null && solvedMoveCount >= 0) {
+        const moves = solve[`${side}Moves`].slice(0, solvedMoveCount);
+        solve[`${side}Moves`] = moves;
+        solve[`${side}MoveCount`] = moves.filter(isTurn).length;
       }
 
-      const timeMs = isPlayer1 ? solve.p1TimeMs! : solve.p2TimeMs!;
-
-      // Round is complete once both players reached a terminal state. This must
-      // include the opponent having DNF'd before this completion, otherwise the
-      // round would hang forever.
-      const roundComplete =
-        (solve.p1Status === 'completed' || solve.p1Status === 'dnf') &&
-        (solve.p2Status === 'completed' || solve.p2Status === 'dnf');
-
+      const roundComplete = terminal(solve.p1Status) && terminal(solve.p2Status);
       if (roundComplete) {
-        this.resolveRoundWinner(solve, match);
-
-        await this.matchRepository.save(match);
-
-        // Update solve stats only for players who actually completed (a DNF has
-        // a null time, which would corrupt the average).
-        const statUpdates: Promise<void>[] = [];
-        if (solve.p1Status === 'completed') {
-          statUpdates.push(
-            this.usersService.incrementSolveStats(
-              match.player1Id,
-              match.puzzleSize,
-              solve.p1IsWinner || false,
-              solve.p1TimeMs!,
-            ),
-          );
-        }
-        if (solve.p2Status === 'completed') {
-          statUpdates.push(
-            this.usersService.incrementSolveStats(
-              match.player2Id,
-              match.puzzleSize,
-              solve.p2IsWinner || false,
-              solve.p2TimeMs!,
-            ),
-          );
-        }
-        await Promise.all(statUpdates);
+        await this.usersService.lockStats(tx, match.player1Id, match.player2Id);
+        await this.scoreRound(tx, solve, match);
+        await tx.save(match);
       }
-
-      await this.solveRepository.save(solve);
-
-      // Check if match is complete
-      const matchComplete =
-        match.player1Score >= WINS_NEEDED || match.player2Score >= WINS_NEEDED;
-
+      await tx.save(solve);
+      const winner: 'p1' | 'p2' | 'draw' | null = !roundComplete ? null
+        : solve.p1IsWinner ? 'p1' : solve.p2IsWinner ? 'p2' : 'draw';
       return {
-        timeMs,
-        roundComplete,
-        p1Time: solve.p1TimeMs,
-        p2Time: solve.p2TimeMs,
-        winner: roundComplete
-          ? solve.p1IsWinner
-            ? 'p1'
-            : solve.p2IsWinner
-              ? 'p2'
-              : 'draw'
-          : null,
+        timeMs: dnf ? null : timeMs, roundComplete, winner,
+        p1Time: solve.p1TimeMs, p2Time: solve.p2TimeMs,
         scores: { p1: match.player1Score, p2: match.player2Score },
-        matchComplete,
+        matchComplete: match.player1Score >= WINS_NEEDED || match.player2Score >= WINS_NEEDED,
       };
     });
   }
 
-  async completeMatch(matchId: string): Promise<{
-    winnerId: string;
-    p1Score: number;
-    p2Score: number;
-    p1MmrDelta: number;
-    p1NewMmr: number;
-    p1NewLeague: string;
-    p2MmrDelta: number;
-    p2NewMmr: number;
-    p2NewLeague: string;
-  } | null> {
-    const match = await this.getMatch(matchId);
-
-    // Idempotency guard: never settle a match twice. Without this, a duplicate
-    // completion (see the solve_complete dedupe) or a forfeit-timer racing the
-    // final solve would call updateRatingAfterMatch a second time and
-    // double-apply MMR / double-count gamesPlayed.
-    if (match.status === 'completed' || match.status === 'forfeited') {
-      return null;
-    }
-
-    const winnerId =
-      match.player1Score >= WINS_NEEDED ? match.player1Id : match.player2Id;
-
-    match.winnerId = winnerId;
-    match.status = 'completed';
-    match.endedAt = new Date();
-
-    // Update ratings
-    const p1Won = match.player1Score >= WINS_NEEDED;
-
-    const [p1Result, p2Result] = await Promise.all([
-      this.usersService.updateRatingAfterMatch(
-        match.player1Id,
-        match.puzzleSize,
-        match.player2MmrBefore!,
-        p1Won,
-      ),
-      this.usersService.updateRatingAfterMatch(
-        match.player2Id,
-        match.puzzleSize,
-        match.player1MmrBefore!,
-        !p1Won,
-      ),
-    ]);
-
-    match.player1MmrAfter = p1Result.mmrAfter;
-    match.player2MmrAfter = p2Result.mmrAfter;
-
-    await this.matchRepository.save(match);
-
-    return {
-      winnerId,
-      p1Score: match.player1Score,
-      p2Score: match.player2Score,
-      p1MmrDelta: p1Result.mmrAfter - p1Result.mmrBefore,
-      p1NewMmr: p1Result.mmrAfter,
-      p1NewLeague: p1Result.league,
-      p2MmrDelta: p2Result.mmrAfter - p2Result.mmrBefore,
-      p2NewMmr: p2Result.mmrAfter,
-      p2NewLeague: p2Result.league,
-    };
-  }
-
-  async abandonMatch(matchId: string): Promise<void> {
-    await this.matchRepository.update(matchId, {
-      status: 'abandoned',
-      endedAt: new Date(),
+  async abandonMatch(matchId: string) {
+    await this.write(matchId, async (tx, match) => {
+      if (match.status !== 'in_progress') return;
+      match.status = 'abandoned';
+      match.endedAt = new Date();
+      await tx.save(match);
     });
   }
 
-  /**
-   * Forfeit a match - the forfeiting player loses, opponent wins by default.
-   * All incomplete solves are marked as DNF for the forfeiting player.
-   */
-  async forfeitMatch(
-    matchId: string,
-    forfeitingPlayerId: string,
-  ): Promise<{
-    winnerId: string;
-    p1Score: number;
-    p2Score: number;
-    p1MmrDelta: number;
-    p1NewMmr: number;
-    p1NewLeague: string;
-    p2MmrDelta: number;
-    p2NewMmr: number;
-    p2NewLeague: string;
-  } | null> {
-    const match = await this.matchRepository.findOne({
-      where: { id: matchId },
-      relations: ['solves'],
-    });
-
-    if (!match || match.status === 'completed' || match.status === 'forfeited') {
-      return null;
-    }
-
-    const isPlayer1Forfeiting = match.player1Id === forfeitingPlayerId;
-    const winnerId = isPlayer1Forfeiting ? match.player2Id : match.player1Id;
-
-    // Mark all incomplete solves as DNF for the forfeiting player
-    for (const solve of match.solves || []) {
-      if (isPlayer1Forfeiting) {
-        if (solve.p1Status !== 'completed') {
-          solve.p1Status = 'dnf';
-          solve.p1TimeMs = null;
-          solve.p1IsWinner = false;
-          solve.p2IsWinner = true;
-        }
-      } else {
-        if (solve.p2Status !== 'completed') {
-          solve.p2Status = 'dnf';
-          solve.p2TimeMs = null;
-          solve.p2IsWinner = false;
-          solve.p1IsWinner = true;
-        }
-      }
-      await this.solveRepository.save(solve);
-    }
-
-    // Set winner's score to wins needed
-    match.winnerId = winnerId;
-    match.status = 'forfeited';
-    match.endedAt = new Date();
-
-    if (isPlayer1Forfeiting) {
-      match.player2Score = WINS_NEEDED;
-    } else {
-      match.player1Score = WINS_NEEDED;
-    }
-
-    // Update ratings - forfeiting player gets a loss
-    const p1Won = !isPlayer1Forfeiting;
-
-    const [p1Result, p2Result] = await Promise.all([
-      this.usersService.updateRatingAfterMatch(
-        match.player1Id,
-        match.puzzleSize,
-        match.player2MmrBefore!,
-        p1Won,
-      ),
-      this.usersService.updateRatingAfterMatch(
-        match.player2Id,
-        match.puzzleSize,
-        match.player1MmrBefore!,
-        !p1Won,
-      ),
-    ]);
-
-    match.player1MmrAfter = p1Result.mmrAfter;
-    match.player2MmrAfter = p2Result.mmrAfter;
-
-    await this.matchRepository.save(match);
-
-    return {
-      winnerId,
-      p1Score: match.player1Score,
-      p2Score: match.player2Score,
-      p1MmrDelta: p1Result.mmrAfter - p1Result.mmrBefore,
-      p1NewMmr: p1Result.mmrAfter,
-      p1NewLeague: p1Result.league,
-      p2MmrDelta: p2Result.mmrAfter - p2Result.mmrBefore,
-      p2NewMmr: p2Result.mmrAfter,
-      p2NewLeague: p2Result.league,
-    };
+  async completeMatch(matchId: string) {
+    return this.settle(matchId);
   }
 
-  /**
-   * Mark a player's solve as DNF (timeout or other reason)
-   */
-  async recordDNF(
-    matchId: string,
-    roundNumber: number,
-    userId: string,
-  ): Promise<{
-    roundComplete: boolean;
-    p1Time: number | null;
-    p2Time: number | null;
-    winner: 'p1' | 'p2' | 'draw' | null;
-    scores: { p1: number; p2: number };
-    matchComplete: boolean;
-  } | null> {
-    return this.withLock(`round:${matchId}`, async () => {
-      const match = await this.getMatch(matchId);
-      const solve = await this.solveRepository.findOne({
-        where: { matchId, roundNumber },
-      });
+  async forfeitMatch(matchId: string, forfeitingPlayerId: string) {
+    return this.settle(matchId, forfeitingPlayerId);
+  }
 
-      if (!solve) return null;
-
-      const isPlayer1 = match.player1Id === userId;
-
-      // Idempotency: don't re-record a DNF (and re-resolve the round) if this
-      // player's solve is already terminal.
-      const callerTerminal = isPlayer1
-        ? solve.p1Status === 'completed' || solve.p1Status === 'dnf'
-        : solve.p2Status === 'completed' || solve.p2Status === 'dnf';
-      if (callerTerminal) return null;
-
-      if (isPlayer1) {
-        solve.p1Status = 'dnf';
-        solve.p1TimeMs = null;
-      } else {
-        solve.p2Status = 'dnf';
-        solve.p2TimeMs = null;
-      }
-
-      // Check if round is complete
-      const roundComplete =
-        (solve.p1Status === 'completed' || solve.p1Status === 'dnf') &&
-        (solve.p2Status === 'completed' || solve.p2Status === 'dnf');
-
-      if (roundComplete) {
-        this.resolveRoundWinner(solve, match);
-        await this.matchRepository.save(match);
-
-        // Credit solve stats for a player who COMPLETED but whose round is only
-        // now closing (they finished first, the opponent then DNF'd). Without
-        // this their solve is silently dropped — recordSolveComplete only awards
-        // stats when its own call is the one that completes the round.
-        const statUpdates: Promise<void>[] = [];
-        if (solve.p1Status === 'completed') {
-          statUpdates.push(
-            this.usersService.incrementSolveStats(
-              match.player1Id,
-              match.puzzleSize,
-              solve.p1IsWinner || false,
-              solve.p1TimeMs!,
-            ),
-          );
+  private settle(matchId: string, resigning?: string) {
+    return this.write(matchId, async (tx, match) => {
+      if (match.status !== 'in_progress' || (resigning && !this.side(match, resigning))) return null;
+      const decided = match.player1Score >= WINS_NEEDED || match.player2Score >= WINS_NEEDED;
+      if (!decided && !resigning) return null;
+      const forfeit = !decided && !!resigning;
+      const p1Won = forfeit ? resigning === match.player2Id : match.player1Score >= WINS_NEEDED;
+      await this.usersService.lockStats(tx, match.player1Id, match.player2Id);
+      const now = new Date();
+      if (forfeit) {
+        for (const solve of await tx.findBy(Solve, { matchId })) {
+          if (terminal(solve.p1Status) && terminal(solve.p2Status)) continue;
+          for (const side of ['p1', 'p2'] as const) {
+            if (!terminal(solve[`${side}Status`])) {
+              solve[`${side}Status`] = 'dnf';
+              solve[`${side}TimeMs`] = null;
+              solve[`${side}SolveEndAt`] = now;
+            }
+          }
+          // Credit a completed solve exactly once. A resignation ends the
+          // match independently of a pending round's time or a prior draw.
+          await this.scoreRound(tx, solve, match);
+          await tx.save(solve);
         }
-        if (solve.p2Status === 'completed') {
-          statUpdates.push(
-            this.usersService.incrementSolveStats(
-              match.player2Id,
-              match.puzzleSize,
-              solve.p2IsWinner || false,
-              solve.p2TimeMs!,
-            ),
-          );
-        }
-        await Promise.all(statUpdates);
+        if (p1Won) match.player1Score = WINS_NEEDED;
+        else match.player2Score = WINS_NEEDED;
       }
-
-      await this.solveRepository.save(solve);
-
-      const matchComplete =
-        match.player1Score >= WINS_NEEDED || match.player2Score >= WINS_NEEDED;
-
+      match.status = forfeit ? 'forfeited' : 'completed';
+      match.winnerId = p1Won ? match.player1Id : match.player2Id;
+      match.endedAt = now;
+      const p1 = await this.usersService.updateRatingAfterMatch(
+        match.player1Id, match.puzzleSize, match.player2MmrBefore!, p1Won, tx,
+      );
+      const p2 = await this.usersService.updateRatingAfterMatch(
+        match.player2Id, match.puzzleSize, match.player1MmrBefore!, !p1Won, tx,
+      );
+      match.player1MmrAfter = p1.mmrAfter;
+      match.player2MmrAfter = p2.mmrAfter;
+      await tx.save(match);
       return {
-        roundComplete,
-        p1Time: solve.p1TimeMs,
-        p2Time: solve.p2TimeMs,
-        winner: roundComplete
-          ? solve.p1IsWinner
-            ? 'p1'
-            : solve.p2IsWinner
-              ? 'p2'
-              : 'draw'
-          : null,
-        scores: { p1: match.player1Score, p2: match.player2Score },
-        matchComplete,
+        winnerId: match.winnerId, p1Score: match.player1Score, p2Score: match.player2Score,
+        p1MmrDelta: p1.mmrAfter - p1.mmrBefore, p1NewMmr: p1.mmrAfter, p1NewLeague: p1.league,
+        p2MmrDelta: p2.mmrAfter - p2.mmrBefore, p2NewMmr: p2.mmrAfter, p2NewLeague: p2.league,
       };
     });
   }
