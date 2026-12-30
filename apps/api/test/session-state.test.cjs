@@ -47,6 +47,7 @@ function fixture(status) {
   return {
     state,
     read: () => context.exports.usersApi.getMe(state.accessToken),
+    connect: () => new Promise(resolve => context.exports.gameSocketAuth(({token}) => resolve(token))),
     began: started.promise,
     finish: release.resolve,
     count: () => refreshed,
@@ -77,3 +78,34 @@ for (const status of [200, 401]) {
     assert.deepEqual([user?.id, accessToken, refreshToken], [2, '2', '20']);
   });
 }
+
+test('A15 | game sockets and HTTP share renewal of an expired session', {timeout: 2000}, async () => {
+  const client = fixture(200);
+  const pending = Promise.all([client.connect(), client.connect(), client.read()]);
+  await client.began;
+  client.finish();
+  const [live, recording] = await pending;
+  assert.equal(client.count(), 1);
+  assert.equal(live, '3');
+  assert.equal(recording, live);
+});
+
+test('A15 | a late renewal cannot sign a socket into the next account', {timeout: 2000}, async () => {
+  const client = fixture(200);
+  const pending = client.connect();
+  await client.began;
+  client.switchAccount();
+  client.finish();
+  assert.equal(await pending, null);
+  assert.equal(client.state.accessToken, '2');
+});
+
+test('an unavailable refresh endpoint stops authentication without erasing the session', {timeout: 2000}, async () => {
+  const client = fixture(503);
+  const pending = client.connect();
+  await client.began;
+  client.finish();
+  assert.equal(await pending, null);
+  assert.equal(client.count(), 1);
+  assert.equal(client.state.user.id, 1);
+});

@@ -34,6 +34,7 @@ async function refreshAccessToken(session: Session): Promise<string | null> {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refreshToken }),
+        signal: globalThis.AbortSignal?.timeout?.(8000),
       });
       if (!response.ok) {
         if (response.status === 401 && current()) useAuthStore.getState().logout();
@@ -53,6 +54,26 @@ async function refreshAccessToken(session: Session): Promise<string | null> {
   } finally {
     if (refreshing?.promise === promise) refreshing = undefined;
   }
+}
+
+// Expiry is only a hint for scheduling renewal. The server still verifies
+// the credential. Live, recording and HTTP requests share the same refresh.
+export function gameSocketAuth(reply: (credentials: { token: string | null }) => void) {
+  const { user, sessionId, accessToken, refreshToken } = useAuthStore.getState();
+  if (!accessToken) return reply({ token: null });
+  let expiresAt = 0;
+  try {
+    const encoded = accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const { exp } = JSON.parse(atob(encoded));
+    if (typeof exp === 'number') expiresAt = exp * 1000;
+  } catch {
+    // A stale or unreadable local token needs a fresh session credential.
+  }
+  if (expiresAt > Date.now()) return reply({ token: accessToken });
+  const session = { user, sessionId, refreshToken };
+  void refreshAccessToken(session).then(token => reply({
+    token: sameSession(session) ? token : null,
+  }));
 }
 
 async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {

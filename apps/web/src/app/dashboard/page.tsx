@@ -127,7 +127,7 @@ export default function DashboardPage() {
   const id = user?.id;
   const router = useRouter();
   const { joinQueue, leaveQueue } = useSocket();
-  const { phase, searchStarted, lobbyError, matchId, disconnected } = useGameStore();
+  const { phase, searchId, searchStarted, lobbyError, matchId, disconnected } = useGameStore();
   const [data, setData] = useState<UserProfile | null>();
   const mounted = useRef(false);
   const searching = phase === 'queuing';
@@ -166,6 +166,19 @@ export default function DashboardPage() {
     }
   }, [matchId, phase, ghost, router]);
 
+  // A server that never acknowledges the request or returns a result must
+  // not leave the player in a permanent search. Only cancel this exact search.
+  useEffect(() => {
+    if (!searching || !searchId) return;
+    const timeout = setTimeout(() => {
+      const current = useGameStore.getState();
+      if (current.phase !== 'queuing' || current.searchId !== searchId || current.searchStarted !== searchStarted) return;
+      leaveQueue();
+      useGameStore.setState({ lobbyError: 'Matchmaking timed out. Check your connection and try again.' });
+    }, searchStarted ? RANKED_HUMAN_WAIT_MS + 6000 : 12000);
+    return () => clearTimeout(timeout);
+  }, [searchId, searching, searchStarted, leaveQueue]);
+
   if (!user || !token) return null;
   const profile = '/profile/' + encodeURIComponent(user.username);
   return <>
@@ -199,7 +212,8 @@ export default function DashboardPage() {
         <Rating data={data?.id === id ? data : data === null ? null : undefined} profile={profile} />
       </div>
       {lobbyError && <div className="play-error row" role="alert">{lobbyError}
-        {lobbyError.includes('active game') && <Link href="/match" className="text-link">Rejoin <Radio size={16} /></Link>}
+        {lobbyError.includes('active game') ? <Link href="/match" className="text-link">Rejoin <Radio size={16} /></Link>
+          : <Link href="/zen/race" className="text-link">Race the bot <ChevronRight size={16} /></Link>}
       </div>}
       <div className="play-options">
         {options.map(({ href, Icon, title, detail }) => <Link className="card" key={href} href={href}>

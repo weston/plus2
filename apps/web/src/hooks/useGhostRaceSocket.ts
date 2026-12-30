@@ -3,7 +3,7 @@
 import { useEffect, useRef, useCallback, useState } from 'react';
 import { watchRecording, type RecordingConnection } from './recordingConnection';
 import { io, Socket } from 'socket.io-client';
-import { refreshGlobalRating } from '@/lib/api';
+import { gameSocketAuth, refreshGlobalRating } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import type { PuzzleSize, LeagueTier, MoveRecord } from '@plus2/shared';
 
@@ -122,7 +122,7 @@ export function useGhostRaceSocket() {
     const socket = io(`${SOCKET_URL}/game`, {
       // Read the current token on every (re)connect so a refresh mid-session
       // reconnects with the fresh token, not the stale creation-time one.
-      auth: (cb) => cb({ token: useAuthStore.getState().accessToken }),
+      auth: gameSocketAuth,
       transports: ['websocket'],
     });
 

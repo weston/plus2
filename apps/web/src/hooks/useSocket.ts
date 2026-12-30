@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { refreshGlobalRating } from '@/lib/api';
+import { gameSocketAuth, refreshGlobalRating } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { useGameStore } from '@/stores/game';
 import { useChallengeStore } from '@/stores/challenge';
@@ -97,7 +97,7 @@ function ensureSocket(): Socket | null {
   const socket = io(`${SOCKET_URL}/game`, {
     // Evaluated on every connection attempt, so reconnects after a token
     // refresh authenticate with the current token, not the creation-time one.
-    auth: (cb) => cb({ token: useAuthStore.getState().accessToken }),
+    auth: gameSocketAuth,
     transports: ['websocket'],
   });
 
@@ -163,12 +163,16 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     useGameStore.getState().clearScheduledMoves();
     useGameStore.setState({ disconnected: true, searchStarted: null, rematch: 'available' });
 
-    // 'io server disconnect' = the server closed us (e.g. an expired access
-    // token mid-session). socket.io does NOT auto-reconnect after a
-    // server-initiated close, so kick it manually — the auth callback reads the
-    // current token, so this self-heals as soon as a valid token exists.
-    if (reason === 'io server disconnect' && useAuthStore.getState().accessToken) {
-      socket.connect();
+    // Socket.IO retries transport interruptions itself. An explicit server
+    // rejection must wait for a new credential or a user action.
+    if (reason === 'io server disconnect') {
+      const message = 'Couldn’t renew your session. Check your connection or sign in again.';
+      useChallengeStore.setState({error: message, challenge: null});
+      const game = useGameStore.getState();
+      useGameStore.setState({
+        lobbyError: message, searchId: null, phase: game.phase === 'queuing' ? 'idle' : game.phase,
+        unavailable: !!game.matchId && game.phase !== 'match_complete',
+      });
     }
   });
 
@@ -192,8 +196,6 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     } else if (data.code.startsWith('CHALLENGE_') || data.code.startsWith('TARGET_') ||
         ['CANNOT_JOIN_OWN', 'CANNOT_CHALLENGE_SELF', 'IN_MATCH', 'INVALID_PUZZLE'].includes(data.code)) {
       useChallengeStore.setState({error: data.message, challenge: null});
-    } else if (data.code === 'AUTH_INVALID' || data.code === 'AUTH_REQUIRED') {
-      useGameStore.setState({ lobbyError: 'Sign in again to play.', searchId: null, phase: 'idle' });
     }
   });
 
@@ -201,6 +203,13 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
   socket.on('queue_joined', (data: ServerEvents['queue_joined']) => {
     const game = useGameStore.getState();
     if (game.phase !== 'queuing' || (data.searchId && game.searchId !== data.searchId)) return;
+    if (!data.searchId) {
+      // A previous server version cannot manage fallback for this client.
+      socket.emit('queue_leave', { searchId: game.searchId });
+      game.reset();
+      useGameStore.setState({ lobbyError: 'Matchmaking is updating. Try again shortly.' });
+      return;
+    }
     useGameStore.setState({
       searchStarted: Date.now(), queuePosition: data.position, estimatedWait: data.estimatedWait,
     });
