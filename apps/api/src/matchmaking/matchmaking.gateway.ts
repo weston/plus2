@@ -17,7 +17,7 @@ import { MatchesService } from '../matches/matches.service';
 import { SoloService } from '../solo/solo.service';
 import { ChatService, CHAT_MAX_LENGTH } from '../chat/chat.service';
 import { UsersService } from '../users/users.service';
-import { PuzzleSize, PUZZLE_SIZES, INSPECTION_DURATION_MS } from '@plus2/shared';
+import { PuzzleSize, PUZZLE_SIZES, INSPECTION_DURATION_MS, RANKED_HUMAN_WAIT_MS } from '@plus2/shared';
 
 interface AuthenticatedSocket extends Socket {
   userId?: string;
@@ -29,6 +29,12 @@ interface AuthenticatedSocket extends Socket {
   startingSession?: boolean;
   identifiedRounds?: boolean;
   leftPage?: boolean;
+  searchId?: string;
+  lastMatchId?: string;
+  lastOpponentId?: string;
+  lastPuzzle?: PuzzleSize;
+  rematchId?: string;
+  challengeAttempt?: symbol;
 }
 
 interface ResumableRound {
@@ -114,6 +120,19 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   }
 
   // Chat rate limiting: userId -> last accepted message timestamp
+  private pairing = new Set<string>();
+  private rematches = new Map<string, {
+    player: AuthenticatedSocket;
+    timer: NodeJS.Timeout;
+  }>();
+
+  private busy(id: string) {
+    return this.pairing.has(id) ||
+      Array.from(this.activeMatches.values()).some(m => !m.completed && (m.player1Id === id || m.player2Id === id)) ||
+      Array.from(this.activeGhostRaces.values()).some(r => r.racerId === id) ||
+      Array.from(this.activeSoloSessions.values()).some(s => s.userId === id);
+  }
+
   private chatLastSentAt = new Map<string, number>();
   private readonly CHAT_MIN_INTERVAL_MS = 1500;
 
@@ -210,21 +229,30 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     if (this.matchmakingInterval) return;
 
     this.matchmakingInterval = setInterval(() => {
-      this.processQueues();
+      void this.processQueues().catch(() => console.error('Could not process matchmaking queues'));
     }, 1000); // Check every second
   }
 
   private async processQueues() {
-    const socketsMap = this.server?.sockets as unknown as Map<string, Socket>;
     for (const size of PUZZLE_SIZES) {
-      // 1. Pair two humans if we can.
-      const match = this.matchmakingService.findMatch(size);
-      if (match) {
-        await this.createMatch(match[0], match[1], size);
-        continue;
-      }
+      const pair = this.matchmakingService.findMatch(size);
+      if (pair) await this.createMatch(pair[0], pair[1], size, 'queue');
 
+      // Only a still-queued, acknowledged search can reach the recorded
+      // fallback. Legacy clients perform their own timeout.
+      for (const entry of this.matchmakingService.getStaleEntries(size, RANKED_HUMAN_WAIT_MS)) {
+        if (!entry.searchId) continue;
+        const socket = this.socketById(entry.socketId);
+        this.matchmakingService.removeBySocketId(entry.socketId);
+        if (socket?.searchId !== entry.searchId) continue;
+        socket.searchId = undefined;
+        socket.emit('queue_fallback', { searchId: entry.searchId, puzzleSize: size });
+      }
     }
+  }
+
+  private socketById(socketId: string) {
+    return (this.server?.sockets as unknown as Map<string, AuthenticatedSocket>)?.get(socketId);
   }
 
   async handleConnection(socket: AuthenticatedSocket) {
@@ -347,6 +375,8 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       // Send current match state to the (re)joining user
       const match = await this.matchesService.getMatch(matchId);
       if (match) {
+        if (match.status !== 'in_progress' || socket.matchId !== matchId) return false;
+        socket.lastPuzzle = match.puzzleSize;
         const opponentUser = match.player1.id === opponentId ? match.player1 : match.player2;
 
         socket.emit('match_found', {
@@ -376,6 +406,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
             socket.emit('round_start', {
               round: matchState.currentRound,
               scramble: currentSolve.scramble,
+              myMoves: (isPlayer1 ? currentSolve.p1Moves : currentSolve.p2Moves).map(m => m.move),
               inspectionStartsAt: matchState.inspectionStartServerMs ?? Date.now(),
               inspectionStartServerMs: matchState.inspectionStartServerMs,
               inspectionEndServerMs: matchState.inspectionEndServerMs,
@@ -440,8 +471,22 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
             // If the opponent already finished this round, send their time.
             const opponentStatus = isPlayer1 ? currentSolve.p2Status : currentSolve.p1Status;
             const opponentTimeMs = isPlayer1 ? currentSolve.p2TimeMs : currentSolve.p1TimeMs;
-            if (opponentStatus === 'completed' && opponentTimeMs != null) {
+            if (opponentStatus === 'completed' || opponentStatus === 'dnf') {
               socket.emit('opponent_done', { timeMs: opponentTimeMs });
+            }
+            const myStatus = isPlayer1 ? currentSolve.p1Status : currentSolve.p2Status;
+            const myTime = isPlayer1 ? currentSolve.p1TimeMs : currentSolve.p2TimeMs;
+            if (myStatus === 'completed' || myStatus === 'dnf') {
+              socket.emit('my_solve_time', { timeMs: myTime });
+              if (opponentStatus === 'completed' || opponentStatus === 'dnf') {
+                const winner = currentSolve.p1IsWinner ? 'p1' : currentSolve.p2IsWinner ? 'p2' : 'draw';
+                socket.emit('solve_result', {
+                  round: matchState.currentRound, yourTime: myTime, opponentTime: opponentTimeMs,
+                  winner: winner === 'draw' ? 'draw' : (winner === 'p1') === isPlayer1 ? 'you' : 'opponent',
+                  scores: { you: isPlayer1 ? match.player1Score : match.player2Score,
+                    opponent: isPlayer1 ? match.player2Score : match.player1Score },
+                });
+              }
             }
 
             console.log(
@@ -463,9 +508,10 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     // explicitly cancelled (page unmount sends challenge_cancel), declined,
     // expired (10 min TTL), or when a joiner finds its creator offline —
     // handleChallengeJoin validates that and cleans up.
-    if (socket.userId) {
-      this.matchmakingService.removeFromQueue(socket.userId);
-    }
+    socket.searchId = undefined;
+    socket.challengeAttempt = undefined;
+    this.matchmakingService.removeBySocketId(socket.id);
+    this.cancelRematch(socket, true);
 
     // A transient transport drop gets a short grace period. Leaving the page
     // or pressing Resign still closes the session immediately.
@@ -545,53 +591,44 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   @SubscribeMessage('queue_join')
   async handleQueueJoin(
     @ConnectedSocket() socket: AuthenticatedSocket,
-    @MessageBody() data: { puzzleSize: PuzzleSize },
+    @MessageBody() data: { puzzleSize: PuzzleSize; searchId?: string },
   ) {
-    if (!socket.userId) {
-      socket.emit('error', { code: 'NOT_AUTHENTICATED', message: 'Not authenticated' });
+    const userId = socket.userId;
+    const searchId = data?.searchId;
+    const fail = (message: string) => socket.emit('error', { code: 'QUEUE_ERROR', message, searchId });
+    if (!userId || !PUZZLE_SIZES.includes(data?.puzzleSize)) {
+      fail('Sign in and choose a supported puzzle.');
       return;
     }
-
-    if (!PUZZLE_SIZES.includes(data.puzzleSize)) {
-      socket.emit('error', { code: 'INVALID_PUZZLE', message: 'Invalid puzzle size' });
+    const owner = this.matchmakingService.queueOwner(userId);
+    if (this.busy(userId) || (owner && owner !== socket.id)) {
+      fail('You already have an active game or search in another tab.');
       return;
     }
-
-    // Check if already in a LIVE match. A finished match's state lingers ~10s
-    // (for rematch/resync); don't block queueing on it — just clear the stale
-    // reference and let the player queue.
-    if (socket.matchId) {
-      const active = this.activeMatches.get(socket.matchId);
-      if (active && !active.completed) {
-        socket.emit('error', { code: 'IN_MATCH', message: 'Already in a match' });
-        return;
-      }
-      socket.matchId = undefined;
-      socket.playerNumber = undefined;
-    }
-
+    if (socket.matchId) socket.leave(socket.matchId);
+    socket.matchId = undefined;
+    socket.playerNumber = undefined;
+    this.cancelRematch(socket, true);
+    socket.searchId = searchId;
     try {
-      const { position } = await this.matchmakingService.addToQueue(
-        socket.userId,
-        socket.id,
-        data.puzzleSize,
+      const { accepted, position } = await this.matchmakingService.addToQueue(
+        userId, socket.id, data.puzzleSize, searchId,
       );
-
-      socket.emit('queue_joined', {
-        position,
-        estimatedWait: this.matchmakingService.getEstimatedWait(data.puzzleSize),
-      });
-    } catch (error) {
-      socket.emit('error', { code: 'QUEUE_ERROR', message: 'Failed to join queue' });
+      if (!accepted || !socket.connected || socket.searchId !== searchId) return;
+      socket.emit('queue_joined', { searchId, position, estimatedWait: RANKED_HUMAN_WAIT_MS / 1000 });
+    } catch {
+      if (socket.searchId === searchId) fail('Could not start the search. Please try again.');
     }
   }
 
   @SubscribeMessage('queue_leave')
-  handleQueueLeave(@ConnectedSocket() socket: AuthenticatedSocket) {
-    if (socket.userId) {
-      this.matchmakingService.removeFromQueue(socket.userId);
-      socket.emit('queue_left', {});
-    }
+  handleQueueLeave(@ConnectedSocket() socket: AuthenticatedSocket,
+    @MessageBody() data?: { searchId?: string }) {
+    if (!socket.userId || (data?.searchId && data.searchId !== socket.searchId)) return;
+    const searchId = socket.searchId;
+    socket.searchId = undefined;
+    this.matchmakingService.removeBySocketId(socket.id);
+    socket.emit('queue_left', { searchId });
   }
 
   // ==========================================================================
@@ -714,7 +751,9 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     if (socket.matchId && this.activeMatches.has(socket.matchId)) return;
     // Explicit rejoin from the match page: take over event routing even if
     // one of the user's other sockets (another tab) is currently attached.
-    await this.attachAndResyncMatch(socket, { takeover: true });
+    if (!await this.attachAndResyncMatch(socket, { takeover: true })) {
+      socket.emit('match_unavailable', {});
+    }
   }
 
   /**
@@ -735,7 +774,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     socket.matchId = undefined;
     socket.playerNumber = undefined;
 
-    if (!match) return;
+    if (!match || match.completed) return;
 
     const isPlayer1 = socket.userId === match.player1Id;
     const opponentId = isPlayer1 ? match.player2Id : match.player1Id;
@@ -776,7 +815,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     if (!socket.matchId || !socket.userId) return;
 
     const match = this.activeMatches.get(socket.matchId);
-    if (!match) return;
+    if (!match || match.completed || !match.player1Done || !match.player2Done) return;
 
     const isPlayer1 = socket.userId === match.player1Id;
     if (isPlayer1) {
@@ -799,7 +838,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   @SubscribeMessage('move')
   async handleMove(
     @ConnectedSocket() socket: AuthenticatedSocket,
-    @MessageBody() data: { seq: number; move: string; tMs: number },
+    @MessageBody() data: { seq: number; move: string; tMs: number; solveId?: string },
   ) {
     if (!socket.matchId || !socket.userId) return;
 
@@ -808,7 +847,9 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     // Ignore moves before the first round starts (currentRound 0 is the
     // pre-round setup window) — they'd arm a bogus solve start/timeout with a
     // solveId of matchId:0.
-    if (match.currentRound === 0) return;
+    if (!match.currentRound || match.completed || !data || !Number.isSafeInteger(data.seq) ||
+        typeof data.move !== 'string' || !Number.isFinite(data.tMs) ||
+        (data.solveId && data.solveId !== socket.matchId + ':' + match.currentRound)) return;
     const serverTs = Date.now();
 
     const isPlayer1 = socket.userId === match.player1Id;
@@ -906,7 +947,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   @SubscribeMessage('solve_complete')
   async handleSolveComplete(
     @ConnectedSocket() socket: AuthenticatedSocket,
-    @MessageBody() data: { timeMs: number | null; solvedMoveCount?: number },
+    @MessageBody() data: { timeMs: number | null; solvedMoveCount?: number; solveId?: string },
   ) {
     if (!socket.matchId || !socket.userId) return;
 
@@ -915,6 +956,8 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
 
     const isPlayer1 = socket.userId === match.player1Id;
 
+    if (!match.currentRound || match.completed ||
+        (data?.solveId && data.solveId !== socket.matchId + ':' + match.currentRound)) return;
     // Idempotency fast-path: once this player is done for the round, drop any
     // duplicate/replayed solve_complete before it can double-score. (The
     // service layer also guards this under the round lock.)
@@ -1009,37 +1052,68 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     }
   }
 
-  @SubscribeMessage('rematch')
-  async handleRematch(@ConnectedSocket() socket: AuthenticatedSocket) {
-    if (!socket.matchId) return;
-    const match = this.activeMatches.get(socket.matchId);
-    if (!match) return;
+  private cancelRematch(socket: AuthenticatedSocket, alsoDecline = false) {
+    const id = socket.rematchId ?? (alsoDecline ? socket.lastMatchId : undefined);
+    socket.rematchId = undefined;
+    if (!id) return;
+    const request = this.rematches.get(id);
+    if (!request || (!alsoDecline && request.player.id !== socket.id)) return;
+    clearTimeout(request.timer);
+    this.rematches.delete(id);
+    request.player.rematchId = undefined;
+    for (const userId of [request.player.userId, request.player.lastOpponentId]) {
+      if (!userId) continue;
+      for (const player of this.findAllSocketsByUserId(userId)) {
+        if (player.lastMatchId === id) player.emit('rematch_closed', { matchId: id });
+      }
+    }
+  }
 
-    const oldMatch = await this.matchesService.getMatch(socket.matchId);
-    // Only allow rematch/requeue once the match has actually ended. Otherwise a
-    // player about to lose could emit `rematch` to delete the live match state
-    // — dodging the ranked loss and stranding the opponent in a zombie match
-    // (their events dead-end, their socket stays IN_MATCH). A live match must
-    // be left via resign/leave, which correctly records the forfeit.
-    if (
-      !oldMatch ||
-      (oldMatch.status !== 'completed' &&
-        oldMatch.status !== 'forfeited' &&
-        oldMatch.status !== 'abandoned')
-    ) {
+  @SubscribeMessage('rematch_cancel')
+  handleCancelRematch(@ConnectedSocket() socket: AuthenticatedSocket, @MessageBody() data?: { matchId?: string }) {
+    if (data?.matchId && data.matchId !== socket.lastMatchId) return;
+    this.cancelRematch(socket, true);
+  }
+
+  @SubscribeMessage('rematch')
+  async handleRematch(@ConnectedSocket() socket: AuthenticatedSocket,
+    @MessageBody() data?: { matchId?: string }) {
+    const { userId, lastOpponentId: other, lastMatchId: id, lastPuzzle: puzzle } = socket;
+    const fail = () => socket.emit('error', { code: 'REMATCH_ERROR', message: 'Rematch unavailable. Find a new opponent instead.' });
+    // These references were set by the server at settlement, independent of
+    // the short lifetime of the completed match in the live play map.
+    if (!userId || !other || !id || !puzzle || (data?.matchId && data.matchId !== id) ||
+        this.busy(userId) || this.busy(other) || this.matchmakingService.queueOwner(other) ||
+        this.matchmakingService.queueOwner(userId)) {
+      fail(); return;
+    }
+    const existing = this.rematches.get(id);
+    if (existing?.player.id === socket.id) return;
+    if (existing) {
+      const first = existing.player;
+      if (!first.connected || first.userId !== other || first.lastOpponentId !== userId || first.rematchId !== id) {
+        this.cancelRematch(first);
+        fail(); return;
+      }
+      clearTimeout(existing.timer);
+      this.rematches.delete(id);
+      first.rematchId = undefined;
+      await this.createMatch({userId: other, socketId: first.id}, {userId, socketId: socket.id}, puzzle, 'rematch');
       return;
     }
-
-    // Clean up the finished match and re-queue the player.
-    this.activeMatches.delete(socket.matchId);
-    socket.matchId = undefined;
-    socket.playerNumber = undefined;
-    await this.handleQueueJoin(socket, { puzzleSize: oldMatch.puzzleSize });
+    const target = this.findAllSocketsByUserId(other).find(s => s.connected && s.lastMatchId === id);
+    if (!target) { fail(); return; }
+    socket.rematchId = id;
+    const timer = setTimeout(() => this.cancelRematch(socket), 30000);
+    this.rematches.set(id, { player: socket, timer });
+    socket.emit('rematch_waiting', { matchId: id });
+    target.emit('rematch_invite', { matchId: id });
   }
 
   @SubscribeMessage('requeue')
   async handleRequeue(@ConnectedSocket() socket: AuthenticatedSocket) {
-    return this.handleRematch(socket);
+    this.cancelRematch(socket, true);
+    return this.handleQueueJoin(socket, { puzzleSize: socket.lastPuzzle ?? '3x3' });
   }
 
   @SubscribeMessage('challenge_create')
@@ -1052,23 +1126,38 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       return;
     }
 
-    if (socket.matchId) {
-      socket.emit('error', { code: 'IN_MATCH', message: 'Already in a match' });
+    if (this.busy(socket.userId) || this.matchmakingService.queueOwner(socket.userId)) {
+      socket.emit('error', { code: 'IN_MATCH', message: 'Finish the current game or search first.' });
       return;
     }
 
+    if (!PUZZLE_SIZES.includes(data?.puzzleSize)) {
+      socket.emit('error', { code: 'CHALLENGE_ERROR', message: 'Choose a supported puzzle.' });
+      return;
+    }
+    const attempt = Symbol();
+    socket.challengeAttempt = attempt;
     // Direct challenge: resolve the target and require them online — the
     // point is a knock on their door, not a dead link.
     let target: { userId: string; username: string } | null = null;
     let targetSockets: AuthenticatedSocket[] = [];
     if (data.targetUsername) {
+      if (typeof data.targetUsername !== 'string') {
+        socket.emit('error', { code: 'TARGET_NOT_FOUND', message: 'Enter a username.' });
+        return;
+      }
       const targetUser = await this.usersService.findByUsername(data.targetUsername).catch(() => null);
+      if (socket.challengeAttempt !== attempt || !socket.connected) return;
       if (!targetUser) {
         socket.emit('error', { code: 'TARGET_NOT_FOUND', message: 'No player with that username' });
         return;
       }
       if (targetUser.id === socket.userId) {
         socket.emit('error', { code: 'CANNOT_CHALLENGE_SELF', message: 'You cannot challenge yourself' });
+        return;
+      }
+      if (this.busy(targetUser.id) || this.matchmakingService.queueOwner(targetUser.id)) {
+        socket.emit('error', { code: 'TARGET_BUSY', message: 'That player is already playing or searching.' });
         return;
       }
       targetSockets = this.findAllSocketsByUserId(targetUser.id);
@@ -1090,16 +1179,23 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
         target,
       );
 
+      if (!socket.connected || socket.challengeAttempt !== attempt || this.busy(socket.userId) ||
+          this.matchmakingService.queueOwner(socket.userId)) {
+        this.matchmakingService.deleteChallenge(challenge.code);
+        return;
+      }
       socket.emit('challenge_created', {
         code: challenge.code,
         puzzleSize: challenge.puzzleSize,
         targetUsername: challenge.targetUsername ?? null,
+        expiresAt: challenge.createdAt + 10 * 60 * 1000,
       });
 
       // Knock on every tab the target has open.
       for (const ts of targetSockets) {
         ts.emit('challenge_incoming', {
           code: challenge.code,
+          expiresAt: challenge.createdAt + 10 * 60 * 1000,
           puzzleSize: challenge.puzzleSize,
           from: {
             id: challenge.creatorId,
@@ -1122,10 +1218,17 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     @MessageBody() data: { code: string },
   ) {
     if (!socket.userId || !data?.code) return;
+    if (typeof data?.code !== 'string' || !/^[a-z0-9]{6}$/i.test(data.code)) {
+      socket.emit('error', { code: 'CHALLENGE_ERROR', message: 'Enter a six-character challenge code.' });
+      return;
+    }
     const challenge = this.matchmakingService.getChallenge(data.code);
     if (!challenge || challenge.targetUserId !== socket.userId) return;
 
     this.matchmakingService.deleteChallenge(data.code);
+    for (const target of this.findAllSocketsByUserId(socket.userId)) {
+      target.emit('challenge_revoked', { code: challenge.code });
+    }
     const socketsMap = this.server?.sockets as unknown as Map<string, Socket>;
     const creatorSocket = (socketsMap?.get(challenge.creatorSocketId) ??
       this.findSocketByUserId(challenge.creatorId)) as AuthenticatedSocket | undefined;
@@ -1135,7 +1238,8 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   @SubscribeMessage('challenge_cancel')
   handleChallengeCancel(@ConnectedSocket() socket: AuthenticatedSocket) {
     if (socket.userId) {
-      const deleted = this.matchmakingService.deleteChallengeByCreator(socket.userId);
+      socket.challengeAttempt = undefined;
+      const deleted = this.matchmakingService.deleteChallengeByCreator(socket.userId, socket.id);
       socket.emit('challenge_cancelled', {});
       // Dismiss any incoming-challenge banners the targets are looking at.
       for (const ch of deleted) {
@@ -1157,11 +1261,15 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       return;
     }
 
-    if (socket.matchId) {
-      socket.emit('error', { code: 'IN_MATCH', message: 'Already in a match' });
+    if (this.busy(socket.userId) || this.matchmakingService.queueOwner(socket.userId)) {
+      socket.emit('error', { code: 'IN_MATCH', message: 'Finish the current game or search first.' });
       return;
     }
 
+    if (typeof data?.code !== 'string' || !/^[a-z0-9]{6}$/i.test(data.code)) {
+      socket.emit('error', { code: 'CHALLENGE_ERROR', message: 'Enter a six-character challenge code.' });
+      return;
+    }
     const challenge = this.matchmakingService.getChallenge(data.code);
     if (!challenge) {
       socket.emit('error', { code: 'CHALLENGE_NOT_FOUND', message: 'Challenge not found or expired' });
@@ -1197,7 +1305,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       });
       return;
     }
-    if (creatorSocket.matchId) {
+    if (this.busy(challenge.creatorId) || this.matchmakingService.queueOwner(challenge.creatorId)) {
       socket.emit('error', {
         code: 'CHALLENGE_NOT_FOUND',
         message: 'Challenge creator is currently in another match',
@@ -1205,36 +1313,19 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       return;
     }
 
-    // Get joiner's info
-    const joinerStats = await this.matchmakingService.addToQueue(
-      socket.userId,
-      socket.id,
-      challenge.puzzleSize,
-    );
-
-    // Remove from queue immediately (we're creating a direct match)
-    this.matchmakingService.removeFromQueue(socket.userId);
-
-    // Delete the challenge
+    // Consume the invitation before the first database read. Invitees never
+    // enter the public queue, even momentarily.
     this.matchmakingService.deleteChallenge(data.code);
-
-    // Create the match
-    const creatorEntry: QueueEntry = {
-      userId: challenge.creatorId,
-      socketId: creatorSocket.id,
-      puzzleSize: challenge.puzzleSize,
-      mmr: challenge.creatorMmr,
-      searchRange: 0,
-      joinedAt: challenge.createdAt,
-      username: challenge.creatorUsername,
-      league: challenge.creatorLeague,
-      // Extended opponent info
-      country: challenge.creatorCountry,
-      gamesPlayed: challenge.creatorGamesPlayed,
-      gamesWon: challenge.creatorGamesWon,
-    };
-
-    await this.createMatch(creatorEntry, joinerStats.entry, challenge.puzzleSize);
+    if (challenge.targetUserId) {
+      for (const target of this.findAllSocketsByUserId(challenge.targetUserId)) {
+        if (target.id !== socket.id) target.emit('challenge_revoked', { code: challenge.code });
+      }
+    }
+    await this.createMatch(
+      { userId: challenge.creatorId, socketId: creatorSocket.id },
+      { userId: socket.userId, socketId: socket.id },
+      challenge.puzzleSize, 'challenge',
+    );
   }
 
   // ==========================================================================
@@ -1289,7 +1380,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       return;
     }
 
-    if (socket.matchId || socket.soloSessionId || socket.ghostRaceId || socket.startingSession) {
+    if (socket.startingSession || this.busy(socket.userId) || this.matchmakingService.queueOwner(socket.userId)) {
       socket.emit('error', { code: 'IN_MATCH', message: 'Already in a match or solo session' });
       return;
     }
@@ -1302,6 +1393,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     try {
       if (!PUZZLE_SIZES.includes(data.puzzleSize)) throw new Error('Invalid puzzle');
       socket.startingSession = true;
+      this.pairing.add(socket.userId);
       socket.identifiedRounds = !!data.identifiedRounds;
       const session = await this.soloService.createSession(socket.userId, data.puzzleSize);
       if (!socket.connected) {
@@ -1327,6 +1419,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       socket.emit('error', { code: 'SOLO_ERROR', message: 'Could not start the recording. Try again.' });
     } finally {
       socket.startingSession = false;
+      this.pairing.delete(socket.userId);
     }
   }
 
@@ -1545,7 +1638,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       return;
     }
 
-    if (socket.matchId || socket.soloSessionId || socket.ghostRaceId || socket.startingSession) {
+    if (socket.startingSession || this.busy(socket.userId) || this.matchmakingService.queueOwner(socket.userId)) {
       socket.emit('error', { code: 'IN_MATCH', message: 'Already in a match or session' });
       return;
     }
@@ -1559,6 +1652,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       // Find a ghost to race against (from specific user if opponentId provided)
       if (!PUZZLE_SIZES.includes(data.puzzleSize)) throw new Error('Invalid puzzle');
       socket.startingSession = true;
+      this.pairing.add(socket.userId);
       socket.identifiedRounds = !!data.identifiedRounds;
       const ghostData = data.opponentId
         ? await this.soloService.findGhostFromUser(socket.userId, data.opponentId, data.puzzleSize)
@@ -1588,6 +1682,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       socket.emit('error', { code: 'GHOST_ERROR', message: 'Failed to start ghost race' });
     } finally {
       socket.startingSession = false;
+      this.pairing.delete(socket.userId);
     }
   }
 
@@ -1977,134 +2072,136 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   // PVP MATCH METHODS
   // ==========================================================================
 
-  private async createMatch(player1: QueueEntry, player2: QueueEntry, puzzleSize: PuzzleSize) {
-    // Create match in database
-    const match = await this.matchesService.createMatch(
-      player1.userId,
-      player2.userId,
-      puzzleSize,
-    );
-
-    // Find sockets using socketId from queue entry, falling back to a lookup
-    // by userId — the recorded socketId goes stale if that player's page
-    // reconnected (e.g. navigation) after joining the queue / creating the
-    // challenge, but the user may well still be connected on a new socket.
-    // Cast sockets to Map since TypeScript types are incorrect for namespace
-    const socketsMap = this.server?.sockets as unknown as Map<string, Socket>;
-    const p1Socket = (socketsMap?.get(player1.socketId) ??
-      this.findSocketByUserId(player1.userId)) as AuthenticatedSocket;
-    const p2Socket = (socketsMap?.get(player2.socketId) ??
-      this.findSocketByUserId(player2.userId)) as AuthenticatedSocket;
-
-    if (!p1Socket || !p2Socket) {
-      console.error('Could not find sockets for matched players', {
-        p1SocketId: player1.socketId,
-        p2SocketId: player2.socketId,
-        serverExists: !!this.server,
-        socketsExists: !!this.server?.sockets,
-      });
-      await this.matchesService.abandonMatch(match.id);
-
-      // findMatch already removed both players from the queue. Re-queue whichever
-      // player is still connected so they aren't silently dropped from matchmaking.
-      for (const [sock, entry] of [
-        [p1Socket, player1],
-        [p2Socket, player2],
-      ] as const) {
-        if (sock) {
-          try {
-            const { position } = await this.matchmakingService.addToQueue(
-              entry.userId,
-              sock.id,
-              puzzleSize,
-            );
-            sock.emit('queue_joined', {
-              position,
-              estimatedWait: this.matchmakingService.getEstimatedWait(puzzleSize),
-            });
-          } catch {
-            sock.emit('error', {
-              code: 'QUEUE_ERROR',
-              message: 'Failed to rejoin queue',
-            });
-          }
-        }
+  private async createMatch(
+    left: Pick<QueueEntry, 'userId' | 'socketId' | 'searchId'>,
+    right: Pick<QueueEntry, 'userId' | 'socketId' | 'searchId'>,
+    puzzleSize: PuzzleSize,
+    source: 'queue' | 'challenge' | 'rematch',
+  ) {
+    const p1Socket = this.socketById(left.socketId);
+    const p2Socket = this.socketById(right.socketId);
+    const valid = (s: AuthenticatedSocket | undefined, entry: typeof left) =>
+      !!s?.connected && s.userId === entry.userId &&
+        (source !== 'queue' || entry.searchId === s.searchId);
+    const fail = () => {
+      for (const [socket, entry] of [[p1Socket, left], [p2Socket, right]] as const) {
+        if (!socket || !valid(socket, entry)) continue;
+        socket.searchId = undefined;
+        socket.emit('error', {
+          code: source === 'queue' ? 'QUEUE_ERROR' : source === 'challenge' ? 'CHALLENGE_ERROR' : 'REMATCH_ERROR',
+          message: 'Could not start the match. Please try again.', searchId: entry.searchId,
+        });
       }
-      return;
+    };
+    if (!p1Socket || !p2Socket || left.userId === right.userId ||
+        this.busy(left.userId) || this.busy(right.userId)) {
+      fail(); return;
     }
+    // The queue tick, invite acceptance and rematch paths all take the same
+    // reservation synchronously. A second tab cannot race the pending insert.
+    this.pairing.add(left.userId);
+    this.pairing.add(right.userId);
+    try {
+      const [player1, player2, p1User, p2User] = await Promise.all([
+        this.matchmakingService.playerInfo(left.userId, left.socketId, puzzleSize),
+        this.matchmakingService.playerInfo(right.userId, right.socketId, puzzleSize),
+        this.usersService.findById(left.userId),
+        this.usersService.findById(right.userId),
+      ]);
+      if (!valid(p1Socket, left) || !valid(p2Socket, right)) { fail(); return; }
+      const match = await this.matchesService.createMatch(left.userId, right.userId, puzzleSize);
+      if (!valid(p1Socket, left) || !valid(p2Socket, right)) {
+        await this.matchesService.abandonMatch(match.id);
+        fail(); return;
+      }
+      for (const socket of [p1Socket, p2Socket]) {
+        this.matchmakingService.removeFromQueue(socket.userId!);
+        this.matchmakingService.deleteChallengeByCreator(socket.userId!);
+        this.cancelRematch(socket, true);
+        socket.searchId = undefined;
+        socket.lastMatchId = socket.lastOpponentId = undefined;
+        socket.lastPuzzle = puzzleSize;
+      }
+      // Set up match state on sockets
+      p1Socket.matchId = match.id;
+      p2Socket.matchId = match.id;
 
-    // Both players are now committed to this match — remove them from every queue
-    // (including other puzzle sizes) so they can't be matched into a second match.
-    this.matchmakingService.removeFromQueue(player1.userId);
-    this.matchmakingService.removeFromQueue(player2.userId);
+      // Join match room (for reconnection support)
+      p1Socket.join(match.id);
+      p2Socket.join(match.id);
 
-    // Set up match state on sockets
-    p1Socket.matchId = match.id;
-    p2Socket.matchId = match.id;
+      // Store userIds, not socket refs (sockets can reconnect with new IDs)
+      this.activeMatches.set(match.id, {
+        player1Id: player1.userId,
+        player2Id: player2.userId,
+        player1Ready: false,
+        player2Ready: false,
+        currentRound: 0,
+      });
 
-    // Join match room (for reconnection support)
-    p1Socket.join(match.id);
-    p2Socket.join(match.id);
+      // Notify players with extended opponent info
+      p1Socket.emit('match_found', {
+        matchId: match.id,
+        opponent: {
+          id: player2.userId,
+          username: player2.username,
+          mmr: player2.mmr,
+          league: player2.league,
+          country: player2.country,
+          gamesPlayed: player2.gamesPlayed,
+          gamesWon: player2.gamesWon,
+          cubeColors: p2User?.preferences?.cubeColors ?? null,
+          cubeLogo: p2User?.preferences?.cubeLogo ?? null,
+        },
+        puzzleSize,
+      });
 
-    // Store userIds, not socket refs (sockets can reconnect with new IDs)
-    this.activeMatches.set(match.id, {
-      player1Id: player1.userId,
-      player2Id: player2.userId,
-      player1Ready: false,
-      player2Ready: false,
-      currentRound: 0,
-    });
+      p2Socket.emit('match_found', {
+        matchId: match.id,
+        opponent: {
+          id: player1.userId,
+          username: player1.username,
+          mmr: player1.mmr,
+          league: player1.league,
+          country: player1.country,
+          gamesPlayed: player1.gamesPlayed,
+          gamesWon: player1.gamesWon,
+          cubeColors: p1User?.preferences?.cubeColors ?? null,
+          cubeLogo: p1User?.preferences?.cubeLogo ?? null,
+        },
+        puzzleSize,
+      });
 
-    // Each player's cube colors travel to the OPPONENT's screen.
-    const [p1User, p2User] = await Promise.all([
-      this.usersService.findById(player1.userId).catch(() => null),
-      this.usersService.findById(player2.userId).catch(() => null),
-    ]);
+      const state = this.activeMatches.get(match.id)!;
+      state.player1Ready = state.player2Ready = true;
+      setTimeout(() => {
+        if (!state.completed && !state.currentRound) {
+          void this.startRound(match.id);
+        }
+      }, 1500);
+    } catch {
+      fail();
+    } finally {
+      this.pairing.delete(left.userId);
+      this.pairing.delete(right.userId);
+    }
+  }
 
-    // Notify players with extended opponent info
-    p1Socket.emit('match_found', {
-      matchId: match.id,
-      opponent: {
-        id: player2.userId,
-        username: player2.username,
-        mmr: player2.mmr,
-        league: player2.league,
-        country: player2.country,
-        gamesPlayed: player2.gamesPlayed,
-        gamesWon: player2.gamesWon,
-        cubeColors: p2User?.preferences?.cubeColors ?? null,
-        cubeLogo: p2User?.preferences?.cubeLogo ?? null,
-      },
-      puzzleSize,
-    });
-
-    p2Socket.emit('match_found', {
-      matchId: match.id,
-      opponent: {
-        id: player1.userId,
-        username: player1.username,
-        mmr: player1.mmr,
-        league: player1.league,
-        country: player1.country,
-        gamesPlayed: player1.gamesPlayed,
-        gamesWon: player1.gamesWon,
-        cubeColors: p1User?.preferences?.cubeColors ?? null,
-        cubeLogo: p1User?.preferences?.cubeLogo ?? null,
-      },
-      puzzleSize,
-    });
-
-    // Auto-ready both players and start first round immediately
-    this.activeMatches.get(match.id)!.player1Ready = true;
-    this.activeMatches.get(match.id)!.player2Ready = true;
-
-    // Small delay before starting first round
-    setTimeout(() => this.startRound(match.id), 2000);
+  private rememberOpponents(id: string) {
+    const state = this.activeMatches.get(id);
+    if (!state) return;
+    for (const [userId, other] of [[state.player1Id, state.player2Id], [state.player2Id, state.player1Id]]) {
+      const socket = this.findAttachedMatchSocket(userId, id) as AuthenticatedSocket | undefined;
+      if (!socket) continue;
+      socket.lastMatchId = id;
+      socket.lastOpponentId = other;
+      socket.lastPuzzle ??= '3x3';
+    }
   }
 
   private async startRound(matchId: string) {
     const matchState = this.activeMatches.get(matchId);
-    if (!matchState) return;
+    if (!matchState || matchState.completed) return;
 
     matchState.currentRound += 1;
     matchState.player1Ready = false;
@@ -2128,9 +2225,28 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       matchState.player2SolveTimeout = undefined;
     }
 
-    // Create solve record with scramble
-    const solve = await this.matchesService.startRound(matchId, matchState.currentRound);
-    if (!solve || this.activeMatches.get(matchId) !== matchState) return;
+    // If persisting the scramble fails, retry the same idempotent round once.
+    // The queue search has already ended, so recovery belongs to this match.
+    const create = () => this.matchesService.startRound(matchId, matchState.currentRound);
+    const solve = await create().catch(() => create()).catch(() => undefined);
+    if (this.activeMatches.get(matchId) !== matchState || matchState.completed || solve === null) return;
+    if (!solve) {
+      matchState.completed = true;
+      this.activeMatches.delete(matchId);
+      if (matchState.inspectionTimer) clearTimeout(matchState.inspectionTimer);
+      if (matchState.player1AbandonTimeout) clearTimeout(matchState.player1AbandonTimeout);
+      if (matchState.player2AbandonTimeout) clearTimeout(matchState.player2AbandonTimeout);
+      for (const id of [matchState.player1Id, matchState.player2Id]) {
+        const current = this.findAttachedMatchSocket(id, matchId) as AuthenticatedSocket | undefined;
+        if (current) {
+          current.matchId = undefined;
+          current.leave(matchId);
+          current.emit('match_unavailable', { matchId, message: 'The round could not start. No rating was changed.' });
+        }
+      }
+      await this.matchesService.abandonMatch(matchId).catch(() => console.error('Failed to close an interrupted match'));
+      return;
+    }
 
     const serverNow = Date.now();
     const inspectionStartsAt = serverNow + 500; // 500ms buffer for network latency
@@ -2304,16 +2420,14 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
         matchStateRef.player2Ready = false;
 
         // Auto-ready for next round after delay
+        const completedRound = matchStateRef.currentRound;
         setTimeout(() => {
-          if (this.activeMatches.has(matchId)) {
-            const ms = this.activeMatches.get(matchId)!;
+          if (this.activeMatches.get(matchId) === matchStateRef &&
+              !matchStateRef.completed && matchStateRef.currentRound === completedRound) {
+            const ms = matchStateRef;
             ms.player1Ready = true;
             ms.player2Ready = true;
-            // Swallow a transient startRound failure instead of leaving an
-            // unhandled rejection that hangs the round and leaks the entry.
-            void this.startRound(matchId).catch((e) => {
-              console.error(`startRound (auto-ready) failed for ${matchId}:`, e);
-            });
+            void this.startRound(matchId);
           }
         }, 3000);
       }
@@ -2346,6 +2460,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     // match_end or re-snapshot ghosts. The first invocation did the work.
     if (!result) return;
     matchState.completed = true;
+    this.rememberOpponents(matchId);
 
     // Look up sockets dynamically
     const p1Socket = this.findMatchSocket(matchState.player1Id, matchId);
@@ -2518,6 +2633,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       return;
     }
     matchState.completed = true;
+    this.rememberOpponents(matchId);
 
     // Notify both players. STRICT lookup: the forfeiting player has usually
     // already left this match (and may be in a new one) — deliver this match's

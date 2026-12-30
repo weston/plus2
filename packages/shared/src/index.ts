@@ -216,8 +216,8 @@ export interface MoveRecord {
 
 // Client → Server
 export interface ClientEvents {
-  queue_join: { puzzleSize: PuzzleSize };
-  queue_leave: Record<string, never>;
+  queue_join: { puzzleSize: PuzzleSize; searchId?: string };
+  queue_leave: { searchId?: string };
   ready: Record<string, never>;
   // Attach to / detach from the user's live match (match page mount/unmount).
   match_rejoin: Record<string, never>;
@@ -231,16 +231,22 @@ export interface ClientEvents {
   chat_send: { text: string };
   match_chat_send: { text: string };
   // tMs is relative to the player's solve start (0 during inspection)
-  move: { seq: number; move: string; tMs: number };
-  solve_complete: { timeMs: number | null };
-  rematch: Record<string, never>;
+  move: { solveId?: string; seq: number; move: string; tMs: number };
+  solve_complete: { solveId?: string; timeMs: number | null; solvedMoveCount?: number };
+  rematch: { matchId?: string };
+  rematch_cancel: { matchId?: string };
   requeue: Record<string, never>;
 }
 
 // Server → Client
 export interface ServerEvents {
-  queue_joined: { position: number; estimatedWait: number };
-  queue_left: Record<string, never>;
+  queue_joined: { position: number; estimatedWait: number; searchId?: string };
+  queue_left: { searchId?: string };
+  rematch_waiting: { matchId: string };
+  rematch_invite: { matchId: string };
+  rematch_closed: { matchId: string };
+  match_unavailable: { matchId?: string; message?: string };
+  queue_fallback: { puzzleSize: PuzzleSize; searchId: string };
   match_found: {
     matchId: string;
     opponent: {
@@ -260,6 +266,7 @@ export interface ServerEvents {
   };
   round_start: {
     round: number;
+    myMoves?: string[];
     scramble: string;
     inspectionStartsAt: number; // server timestamp
     solveId?: string; // `${matchId}:${round}` — opponent_move events are tagged with this
@@ -301,6 +308,7 @@ export interface ServerEvents {
     scores: { you: number; opponent: number };
   };
   match_end: {
+    forfeit?: boolean;
     winner: 'you' | 'opponent';
     finalScores: { you: number; opponent: number };
     mmrDelta: number;
@@ -310,6 +318,7 @@ export interface ServerEvents {
   opponent_disconnect: Record<string, never>;
   challenge_incoming: {
     code: string;
+    expiresAt?: number;
     puzzleSize: PuzzleSize;
     from: { id: string; username: string; mmr: number; league: LeagueTier; country?: string | null };
   };

@@ -14,6 +14,7 @@ import {
 export interface QueueEntry {
   userId: string;
   socketId: string;
+  searchId?: string;
   puzzleSize: PuzzleSize;
   mmr: number;
   searchRange: number;
@@ -56,6 +57,7 @@ export class MatchmakingService {
 
   // Challenge links - code -> Challenge
   private challenges: Map<string, Challenge> = new Map();
+  private joining = new Map<string, { socketId: string }>();
 
   constructor(
     @InjectRepository(User)
@@ -64,11 +66,7 @@ export class MatchmakingService {
     private statsRepository: Repository<UserPuzzleStats>,
   ) {}
 
-  async addToQueue(
-    userId: string,
-    socketId: string,
-    puzzleSize: PuzzleSize,
-  ): Promise<{ entry: QueueEntry; position: number }> {
+  async playerInfo(userId: string, socketId: string, puzzleSize: PuzzleSize): Promise<QueueEntry> {
     const user = await this.userRepository.findOne({ where: { id: userId } });
     if (!user) throw new Error('User not found');
 
@@ -76,35 +74,57 @@ export class MatchmakingService {
       where: { userId, puzzleSize },
     });
 
-    const queue = this.queues.get(puzzleSize)!;
-
-    // Remove if already in queue
-    queue.delete(userId);
-
-    const entry: QueueEntry = {
+    return {
       userId,
       socketId,
       puzzleSize,
-      mmr: stats?.mmr || 1000,
+      mmr: stats?.mmr ?? 1000,
       searchRange: MATCHMAKING_INITIAL_RANGE,
       joinedAt: Date.now(),
       username: user.username,
-      league: user.league,
+      league: stats?.league ?? user.league,
       // Extended opponent info
       country: user.country || null,
       gamesPlayed: stats?.gamesPlayed || 0,
       gamesWon: stats?.gamesWon || 0,
     };
 
-    queue.set(userId, entry);
+  }
 
-    return {
-      entry,
-      position: queue.size,
-    };
+  queueOwner(userId: string) {
+    const pending = this.joining.get(userId);
+    if (pending) return pending.socketId;
+    for (const queue of this.queues.values()) {
+      const current = queue.get(userId);
+      if (current) return current.socketId;
+    }
+    return null;
+  }
+
+  async addToQueue(userId: string, socketId: string, puzzleSize: PuzzleSize, searchId?: string) {
+    const owner = this.queueOwner(userId);
+    if (owner && owner !== socketId) throw new Error('A search is already active in another tab');
+    this.removeFromQueue(userId);
+    // Reserve before looking up the player. A leave or newer join can revoke
+    // this specific reservation even if the lookup completes out of order.
+    const attempt = { socketId };
+    this.joining.set(userId, attempt);
+    try {
+      const entry = await this.playerInfo(userId, socketId, puzzleSize);
+      const queue = this.queues.get(puzzleSize)!;
+      const accepted = this.joining.get(userId) === attempt;
+      if (accepted) {
+        entry.searchId = searchId;
+        queue.set(userId, entry);
+      }
+      return { entry, position: queue.size, accepted };
+    } finally {
+      if (this.joining.get(userId) === attempt) this.joining.delete(userId);
+    }
   }
 
   removeFromQueue(userId: string, puzzleSize?: PuzzleSize): void {
+    this.joining.delete(userId);
     if (puzzleSize) {
       this.queues.get(puzzleSize)?.delete(userId);
     } else {
@@ -116,6 +136,9 @@ export class MatchmakingService {
   }
 
   removeBySocketId(socketId: string): void {
+    for (const [userId, reservation] of this.joining) {
+      if (reservation.socketId === socketId) this.joining.delete(userId);
+    }
     for (const queue of this.queues.values()) {
       for (const [userId, entry] of queue.entries()) {
         if (entry.socketId === socketId) {
@@ -234,8 +257,8 @@ export class MatchmakingService {
       puzzleSize,
       createdAt: Date.now(),
       creatorUsername: user.username,
-      creatorMmr: stats?.mmr || 1000,
-      creatorLeague: user.league,
+      creatorMmr: stats?.mmr ?? 1000,
+      creatorLeague: stats?.league ?? user.league,
       // Extended opponent info
       creatorCountry: user.country || null,
       creatorGamesPlayed: stats?.gamesPlayed || 0,
@@ -248,7 +271,7 @@ export class MatchmakingService {
 
     // Auto-expire after 10 minutes
     setTimeout(() => {
-      this.challenges.delete(code);
+      if (this.challenges.get(code) === challenge) this.challenges.delete(code);
     }, 10 * 60 * 1000);
 
     return challenge;
