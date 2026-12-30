@@ -151,6 +151,8 @@ export default function SettingsPage() {
     // Ignore bare modifier presses; capture the key case-sensitively (an
     // uppercase key binds the wide-move variant, matching DEFAULT_KEYBINDINGS).
     if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+    if (e.key === 'Escape') { setEditingMove(null); setMessage(''); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey || e.key === ' ' || e.key === 'Tab') return;
     const key = e.key;
 
     // bindings is key -> move. If this key already maps to a DIFFERENT move,
@@ -177,8 +179,8 @@ export default function SettingsPage() {
   // Reverse lookup: which key currently maps to this move (bindings is key->move).
   const keyForMove = (move: string): string | null => {
     if (!activeProfile) return null;
-    const entry = Object.entries(activeProfile.bindings).find(([, m]) => m === move);
-    return entry ? entry[0] : null;
+    return Object.entries(activeProfile.bindings).filter(([, m]) => m === move)
+      .map(([key]) => key).join(' · ') || null;
   };
 
   useEffect(() => {
@@ -383,12 +385,14 @@ export default function SettingsPage() {
   if (!user) return null;
 
   // Group moves by type
-  const faceRMoves = ALL_MOVES.filter((m) => m.startsWith('R'));
-  const faceLMoves = ALL_MOVES.filter((m) => m.startsWith('L'));
-  const faceUMoves = ALL_MOVES.filter((m) => m.startsWith('U'));
-  const faceDMoves = ALL_MOVES.filter((m) => m.startsWith('D'));
-  const faceFMoves = ALL_MOVES.filter((m) => m.startsWith('F'));
-  const faceBMoves = ALL_MOVES.filter((m) => m.startsWith('B'));
+  const faceRMoves = ALL_MOVES.filter((m) => m.startsWith('R') && !m.includes('w'));
+  const faceLMoves = ALL_MOVES.filter((m) => m.startsWith('L') && !m.includes('w'));
+  const faceUMoves = ALL_MOVES.filter((m) => m.startsWith('U') && !m.includes('w'));
+  const faceDMoves = ALL_MOVES.filter((m) => m.startsWith('D') && !m.includes('w'));
+  const faceFMoves = ALL_MOVES.filter((m) => m.startsWith('F') && !m.includes('w'));
+  const faceBMoves = ALL_MOVES.filter((m) => m.startsWith('B') && !m.includes('w'));
+  const wideMoves = ALL_MOVES.filter(m => m.includes('w'));
+  const legacyWideMoves = ALL_MOVES.filter(m => /^[rludfb]/.test(m) && Object.values(activeProfile?.bindings ?? {}).includes(m));
   const sliceMoves = ALL_MOVES.filter((m) => ['M', 'E', 'S'].some((s) => m.startsWith(s)));
   const rotations = ALL_MOVES.filter((m) => ['x', 'y', 'z'].some((s) => m.startsWith(s)));
 
@@ -397,7 +401,7 @@ export default function SettingsPage() {
       <h4 className="text-sm font-semibold text-gray-400 mb-2">{title}</h4>
       <div className="grid grid-cols-3 gap-2">
         {moves.map((move) => (
-          <div
+          <button type="button" aria-label={move + " key " + (keyForMove(move) ?? "unassigned")}
             key={move}
             onClick={() => setEditingMove(move)}
             className={`flex items-center justify-between p-2 rounded cursor-pointer transition-all ${
@@ -412,7 +416,7 @@ export default function SettingsPage() {
                 ? '...'
                 : keyForMove(move) || '-'}
             </span>
-          </div>
+          </button>
         ))}
       </div>
     </div>
@@ -505,6 +509,8 @@ export default function SettingsPage() {
               <div className="grid md:grid-cols-2 gap-6">
                 {renderMoveGroup('Slice Moves', sliceMoves)}
                 {renderMoveGroup('Rotations', rotations)}
+                {renderMoveGroup('Wide turns', wideMoves)}
+                {legacyWideMoves.length > 0 && renderMoveGroup('Wide turn aliases', legacyWideMoves)}
               </div>
             </div>
           </div>

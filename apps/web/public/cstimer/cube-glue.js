@@ -66,7 +66,7 @@
 
     // Slice moves (middle layer, csTimer convention)
     if (letter === 'M') return [2, 2, 'L', pow];
-    if (letter === 'E') return [2, 2, 'U', pow];
+    if (letter === 'E') return [2, 2, 'D', pow];
     if (letter === 'S') return [2, 2, 'F', pow];
 
     // Lowercase single letters are wide moves (r, l, u, d, f, b)
@@ -92,6 +92,69 @@
 
   var DEFAULT_COLORS = [0xffffff, 0xff0000, 0x00ff00, 0xffff00, 0xff9000, 0x0000ff];
 
+  // Draw the 3D model with orthographic projection. The engine owns the
+  // rotations and state. Each facelet's local basis projects to a 2D affine
+  // transform, so stickers, highlights and logos all follow the same turn.
+  function drawCube(canvas, model, yaw, pitch) {
+    var ctx = canvas.getContext('2d');
+    var width = canvas.width;
+    var dim = model.options.dimension;
+    if (!width) return;
+    var a = yaw * Math.PI / 24, b = pitch * Math.PI / 24;
+    var sa = Math.sin(a), ca = Math.cos(a), sb = Math.sin(b), cb = Math.cos(b);
+    function project(x, y, z) {
+      var depth = sa * x + ca * z;
+      return [ca * x - sa * z, sb * depth - cb * y, cb * depth + sb * y];
+    }
+    var pieces = [], scale = width / (dim * 3.55);
+    model.cubePieces.forEach(function(face, f) {
+      face.forEach(function(piece, i) {
+        var m = piece[1].matrix;
+        var normal = project(m.n13, m.n23, m.n33);
+        if (normal[2] <= 0.001) return;
+        pieces.push({
+          p: project(m.n14, m.n24, m.n34),
+          u: project(m.n11, m.n21, m.n31),
+          v: project(-m.n12, -m.n22, -m.n32),
+          color: model.options.faceColors[f],
+          logo: f === 0 && i === (dim * dim - 1) / 2 && model.logoMaterial && model.logoMaterial.map,
+          light: 0.5 + normal[2] * 0.16 - normal[0] * 0.20 - normal[1] * 0.44,
+        });
+      });
+    });
+    pieces.sort(function(l,r) { return l.p[2] - r.p[2]; });
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.clearRect(0, 0, width, width);
+    // Physical gaps read as dark plastic, never the opposite sticker.
+    function square(size, radius, color) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(-size, -size, 2*size, 2*size, radius);
+      else ctx.rect(-size,-size,2*size,2*size);
+      ctx.fill();
+    }
+    pieces.forEach(function(tile) {
+      var u = tile.u, v = tile.v;
+      ctx.setTransform(scale*u[0], scale*u[1], scale*v[0], scale*v[1],
+        width / 2 + scale * tile.p[0], width / 2 + scale * tile.p[1]);
+      square(1.032, 0.11, '#080a10');
+      square(0.948, 0.155, '#171922');
+      square(0.9, 0.14, '#' + tile.color.toString(16).padStart(6, '0'));
+      if (tile.logo) ctx.drawImage(tile.logo.image, -0.86,-0.86,1.72,1.72);
+      var shade = ctx.createLinearGradient(-v[0], -v[1], v[0], v[1]);
+      var dark = Math.max(0.02, 0.29 - tile.light * 0.31);
+      shade.addColorStop(0, 'rgba(255,255,255,0.20)');
+      shade.addColorStop(0.6, 'rgba(255,255,255,0.01)');
+      shade.addColorStop(1, 'rgba(8,12,23,0.08)');
+      square(0.9, 0.14, shade);
+      square(0.9, 0.14, 'rgba(3,6,15,' + dark + ')');
+      ctx.lineWidth = 0.032;
+      ctx.strokeStyle = 'rgba(255,255,255,0.24)';
+      ctx.stroke();
+    });
+    ctx.setTransform(1,0,0,1,0,0);
+  }
+
   window.makeCstimerCube = function (container, opts) {
     opts = opts || {};
     var dim = opts.dimension || 3;
@@ -109,6 +172,7 @@
     }
 
     var type = {
+      drawCube: drawCube,
       type: 'cube',
       dimension: dim,
       faceColors: opts.faceColors || DEFAULT_COLORS,
@@ -206,6 +270,8 @@
       isSolved: function () { return isSolvedFacelet(tw().getFacelet(tw()), dim); },
       resize: function () { scene.resize(); },
       reset: function () {
+        solvedFired = false;
+        solvedAtCount = -1;
         scene.initializeTwisty(type); // back to solved (fresh twisty)
         if (currentLogoUrl) setLogo(currentLogoUrl); // re-texture the new center sticker
       },

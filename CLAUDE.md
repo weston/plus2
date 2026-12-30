@@ -17,7 +17,7 @@ npm workspaces, three packages:
   badges, scramble lengths). The **socket contract** lives here as `ClientEvents` /
   `ServerEvents` interfaces. Both apps import it as `@plus2/shared`.
 - `apps/api` — NestJS backend (REST + Socket.IO). Global route prefix `/api` (except `/health`).
-- `apps/web` — Next.js 14 App Router frontend (React 18, TailwindCSS, Zustand, cubing.js).
+- `apps/web` — Next.js 14 App Router frontend (React 18, TailwindCSS, Zustand, csTimer).
 
 ### Build ordering matters
 
@@ -29,7 +29,7 @@ shared first. After editing `packages/shared`, run `npm run build -w packages/sh
 ## Commands
 
 ```bash
-npm install                        # also runs patch-package (patches cubing, see patches/)
+npm install
 npm run dev                        # api + web together (concurrently)
 npm run dev:api                    # NestJS watch, :3001
 npm run dev:web                    # Next.js, :3000
@@ -69,7 +69,7 @@ stashed on `globalThis` and kept across page navigation — do not create per-pa
 (it caused disconnect/reconnect churn at match start). Event handlers write into Zustand
 stores (`stores/game.ts`, `auth.ts`, `challenge.ts`, `chatroom.ts`, `cubePrefs.ts`), so
 they're registered once per socket, not per component. `useSoloSocket` / `useGhostRaceSocket`
-are mode-specific wrappers. Cube rendering uses cubing.js `TwistyPlayer` via `TwistyCube.tsx`.
+are mode-specific wrappers. Cube rendering uses the vendored csTimer scripts via `TwistyCube.tsx`.
 
 ## Conventions & gotchas
 

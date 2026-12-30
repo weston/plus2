@@ -1,14 +1,15 @@
 import type { Metadata } from 'next';
-import { Inter } from 'next/font/google';
+import '@fontsource-variable/inter';
+import '@fontsource-variable/space-grotesk';
 import './globals.css';
-import { ThemeSwitcher } from '@/components/ThemeSwitcher';
+import './plus2.css';
 import { IncomingChallengeBanner } from '@/components/IncomingChallengeBanner';
 
-const inter = Inter({ subsets: ['latin'] });
+
 
 export const metadata: Metadata = {
-  title: 'Plus2 - Virtual Rubik\'s Cube Racing',
-  description: 'Solve a virtual Rubik\'s cube from your keyboard and race live opponents in your browser. No physical cube needed.',
+  title: 'Plus2 · Speedcubing races',
+  description: 'Turn a virtual 3×3 on your phone or keyboard. Practice, challenge a friend or race for a place on the leaderboard.',
 };
 
 // Apply the saved theme before paint to avoid a flash of the default theme.
@@ -24,9 +25,8 @@ export default function RootLayout({
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
-      <body className={inter.className}>
+      <body>
         {children}
-        <ThemeSwitcher />
         <IncomingChallengeBanner />
       </body>
     </html>

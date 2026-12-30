@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { Palette } from 'lucide-react';
+import { useEffect, useState, useRef } from 'react';
 
 type ThemeId = 'premium' | 'glass' | 'minimal' | 'neon';
 
 const THEMES: { id: ThemeId; label: string; swatch: string }[] = [
-  { id: 'premium', label: 'Premium', swatch: '#7c5cff' },
+  { id: 'premium', label: 'Premium', swatch: '#ffbe42' },
   { id: 'glass', label: 'Glass', swatch: '#22d3ee' },
   { id: 'minimal', label: 'Minimal', swatch: '#c7f94b' },
   { id: 'neon', label: 'Neon', swatch: '#00e5ff' },
@@ -16,12 +17,27 @@ const STORAGE_KEY = 'plus2-theme';
 export function ThemeSwitcher() {
   const [theme, setTheme] = useState<ThemeId>('premium');
   const [open, setOpen] = useState(false);
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const click = (e: PointerEvent) => {
+      if (!panel.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const close = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    window.addEventListener('pointerdown', click);
+    window.addEventListener('keydown', close);
+    return () => {
+      window.removeEventListener('pointerdown', click);
+      window.removeEventListener('keydown', close);
+    };
+  }, [open]);
 
   useEffect(() => {
     // Validate the stored value against the known theme ids — a corrupt or
     // legacy value would otherwise be stamped onto data-theme and yield an
     // unstyled theme. Fall back to the default when it isn't recognized.
-    const stored = localStorage.getItem(STORAGE_KEY);
+    let stored: string | null = null;
+    try { stored = localStorage.getItem(STORAGE_KEY); } catch {}
     const saved: ThemeId = THEMES.some((t) => t.id === stored) ? (stored as ThemeId) : 'premium';
     setTheme(saved);
     document.documentElement.setAttribute('data-theme', saved);
@@ -41,19 +57,19 @@ export function ThemeSwitcher() {
   const current = THEMES.find((t) => t.id === theme) ?? THEMES[0];
 
   return (
-    <div className="fixed bottom-4 right-4 z-50 select-none">
+    <div ref={panel} className="relative select-none">
       {open && (
         <div
-          className="mb-2 w-44 rounded-xl border p-1.5 shadow-2xl"
+          className="absolute right-0 top-full z-50 mt-2 w-44 rounded-xl border p-1.5 shadow-2xl"
           style={{
-            background: 'var(--card-bg)',
+            background: 'var(--popover)',
             borderColor: 'var(--card-border)',
             backdropFilter: 'var(--card-blur)',
             WebkitBackdropFilter: 'var(--card-blur)' as unknown as string,
           }}
         >
           <p className="px-3 pb-1.5 pt-1 text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-            Theme (preview)
+            Theme
           </p>
           {THEMES.map((t) => (
             <button
@@ -73,23 +89,9 @@ export function ThemeSwitcher() {
           ))}
         </div>
       )}
-      <button
-        onClick={() => setOpen((o) => !o)}
-        className="flex items-center gap-2 rounded-full border px-4 py-2.5 text-sm font-medium shadow-xl transition-transform hover:scale-105"
-        style={{
-          background: 'var(--card-bg)',
-          borderColor: 'var(--card-border)',
-          color: 'var(--text)',
-          backdropFilter: 'var(--card-blur)',
-          WebkitBackdropFilter: 'var(--card-blur)' as unknown as string,
-        }}
-        title="Switch theme"
-      >
-        <span
-          className="h-3 w-3 rounded-full"
-          style={{ background: current.swatch, boxShadow: `0 0 8px ${current.swatch}` }}
-        />
-        {current.label}
+      <button aria-label="Change theme" title={'Theme · ' + current.label} aria-expanded={open}
+        className="icon-btn" onClick={() => setOpen(v => !v)}>
+        <Palette size={19} />
       </button>
     </div>
   );

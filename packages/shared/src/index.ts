@@ -55,6 +55,7 @@ export function getLeagueFromRating(mmr: number): LeagueTier {
 export interface User {
   id: string;
   email: string;
+  isAdmin?: boolean;
   username: string;
   mmr: number;
   league: LeagueTier;
@@ -101,7 +102,14 @@ export const ALL_MOVES = [
   'x', "x'",
   'y', "y'",
   'z', "z'",
-  // Wide moves for 4x4/5x5
+  // WCA wide turns, including the defaults used on 3×3.
+  'Rw', "Rw'", 'Rw2',
+  'Lw', "Lw'", 'Lw2',
+  'Uw', "Uw'", 'Uw2',
+  'Dw', "Dw'", 'Dw2',
+  'Fw', "Fw'", 'Fw2',
+  'Bw', "Bw'", 'Bw2',
+  // Preserve lowercase aliases used by older profiles.
   'r', "r'", 'r2',
   'l', "l'", 'l2',
   'u', "u'", 'u2',

@@ -9,13 +9,14 @@
     "lint": "next lint"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^5.2.0",
+    "@fontsource-variable/space-grotesk": "^5.2.0",
     "@plus2/shared": "1.0.0",
-    "cubing": "^0.45.0",
+    "lucide-react": "^0.468.0",
     "next": "^14.0.4",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "socket.io-client": "^4.6.1",
-    "twisty": "github:cubing/twisty.js",
     "zustand": "^4.4.7"
   },
   "devDependencies": {

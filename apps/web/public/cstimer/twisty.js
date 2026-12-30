@@ -162,7 +162,9 @@ window.twistyjs = (function() {
 			ori = ori.split(',');
 			moveCamera(~~ori[0] - 6, ~~ori[1] - 6);
 			camera.target.position = new THREE.Vector3(0, -0.075, 0);
-			renderer.setSize(min, min);
+			var pixels = Math.round(min * Math.min(2.5, window.devicePixelRatio || 1));
+			renderer.setSize(pixels, pixels);
+			twistyCanvas.style.width = twistyCanvas.style.height = min + 'px';
 			render();
 		};
 
@@ -296,8 +298,10 @@ window.twistyjs = (function() {
 			moveCameraDelta(deltaTheta, deltaPhi || 0);
 		}
 
+		// Plus2 draws from the live piece matrices, including partially rotated layers.
 		function render() {
-			renderer.render(scene, camera);
+			if (twisty.type.drawCube) twisty.type.drawCube(twistyCanvas, twisty, cameraTheta, cameraPhi);
+			else renderer.render(scene, camera);
 		}
 
 		function moveCameraDelta(deltaTheta, deltaPhi) {

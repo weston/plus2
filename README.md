@@ -16,7 +16,7 @@ A real-time competitive Rubik's cube racing platform with matchmaking, ELO/MMR r
 - **Frontend**: Next.js 14, React 18, TailwindCSS, Zustand
 - **Backend**: NestJS, TypeORM, Socket.IO
 - **Database**: PostgreSQL
-- **Cube Rendering**: cubing.js (TwistyPlayer)
+- **Cube Rendering**: vendored csTimer renderer (see apps/web/public/cstimer/NOTICE)
 
 ## Quick Start
 
