@@ -1,3 +1,4 @@
+import { sessionKeys } from './session-keys';
 import { Module } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
@@ -18,7 +19,7 @@ import { KeybindingProfile } from '../keybindings/keybinding-profile.entity';
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: (configService: ConfigService) => ({
-        secret: configService.get('JWT_SECRET', 'plus2-secret-change-me'),
+        secret: sessionKeys().access,
         signOptions: {
           // Short-lived access token; clients use the refresh token to renew.
           expiresIn: configService.get('JWT_EXPIRES_IN', '15m'),

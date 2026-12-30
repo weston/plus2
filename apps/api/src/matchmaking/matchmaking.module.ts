@@ -1,7 +1,7 @@
+import { sessionKeys } from '../auth/session-keys';
 import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { JwtModule } from '@nestjs/jwt';
-import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MatchmakingGateway } from './matchmaking.gateway';
 import { MatchmakingService } from './matchmaking.service';
 import { User } from '../users/user.entity';
@@ -15,10 +15,8 @@ import { ChatModule } from '../chat/chat.module';
   imports: [
     TypeOrmModule.forFeature([User, UserPuzzleStats]),
     JwtModule.registerAsync({
-      imports: [ConfigModule],
-      inject: [ConfigService],
-      useFactory: (configService: ConfigService) => ({
-        secret: configService.get('JWT_SECRET', 'plus2-secret-change-me'),
+      useFactory: () => ({
+        secret: sessionKeys().access,
       }),
     }),
     forwardRef(() => MatchesModule),
