@@ -69,12 +69,12 @@ export class UsersController {
 
   @Get('me')
   @UseGuards(JwtAuthGuard)
-  async getMe(@Request() req: { user: { id: string; isAdmin?: boolean } }) {
+  async getMe(@Request() req: { user: { id: string; isAdmin?: boolean; email?: string } }) {
     // isAdmin is exposed only to the authenticated self here, never on the public
     // getProfile shape (GET /users/:id). req.user is the full (password-stripped)
     // user loaded by the JWT strategy, so isAdmin is available without a re-query.
     const profile = await this.usersService.getProfile(req.user.id);
-    return { ...profile, isAdmin: !!req.user.isAdmin };
+    return { ...profile, email: req.user.email, isAdmin: !!req.user.isAdmin };
   }
 
   @Patch('me')

@@ -81,7 +81,7 @@ export function SiteNav() {
                   <Link href="/challenge"><Flag /> Play a friend</Link>
                   <Link href="/settings"><Settings2 /> Settings</Link>
                   {player.isAdmin && <Link href="/admin/reports"><Shield /> Reports</Link>}
-                  <button onClick={() => { logout(); router.replace('/'); }}><LogOut /> Sign out</button>
+                  <button onClick={() => { logout(); router.replace('/login'); }}><LogOut /> Sign out</button>
                 </>}
               </div>
             )}

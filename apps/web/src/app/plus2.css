@@ -399,3 +399,53 @@ button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible,s
  .play-rating .overline { letter-spacing:0; }
 }
 
+
+/* Invitations */
+.friend-page { max-width:868px; }
+.friend-page .page-heading { margin-top:12px; }
+.friend-page .focus-card h2 { margin:16px 0 12px; overflow-wrap:anywhere; }
+.friend-code { font:700 clamp(2rem,8vw,2.8rem) var(--mono); letter-spacing:.11em; padding:22px 0 20px; user-select:all; }
+.friend-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; }
+.friend-grid .card { display:flex; flex-direction:column; gap:10px; padding:28px; }
+.friend-grid h2 { font-size:1.35rem; }
+.friend-grid .option-symbol { margin-bottom:10px; }
+.friend-grid .row,.friend-grid .card > button { margin-top:14px; }
+.friend-grid .row .btn { flex:none; }
+.friend-grid input { flex:1; min-height:45px; font-size:1rem; }
+.friend-grid #invite { font-family:var(--mono); letter-spacing:.08em; }
+.friend-grid label { display:block; color:var(--text-muted); font-size:.88rem; line-height:1.65; }
+.friend-grid .direct { grid-column:1/-1; display:grid; grid-template-columns:auto 1fr minmax(250px,44%); align-items:center; gap:18px; }
+.friend-grid .direct label { margin-top:6px; }
+.friend-grid .direct .row,.friend-grid .direct .option-symbol { margin:0; }
+.friend-grid.joining > form:first-of-type { order:-1; border-color:var(--accent); }
+.friend-alert { position:fixed; bottom:18px; right:18px; width:min(340px,100% - 36px); z-index:40; box-shadow:0 15px 70px #0008; background:var(--popover); }
+.friend-alert .status-note { margin:8px 0 18px; }
+.alert-line { color:var(--danger); margin-bottom:18px; padding:14px 18px; font-size:.91rem;
+  border-radius:12px; background:color-mix(in srgb,var(--danger) 9%,transparent); overflow-wrap:anywhere; }
+@media(max-width:830px) {
+ .friend-grid .card { padding:22px; }
+ .friend-grid .direct { grid-template-columns:auto 1fr; }
+ .friend-grid .direct .row { grid-column:1/-1; }
+}
+@media(max-width:700px) {
+ .friend-page { padding-top:10px; }
+ .friend-page .page-heading { margin-bottom:18px; }
+ .friend-page .page-heading p { font-size:.82rem; }
+ .friend-grid { grid-template-columns:1fr; gap:12px; }
+ .friend-grid .card { display:grid; grid-template-columns:auto 1fr; align-items:center; gap:3px 12px; padding:18px; }
+ .friend-grid .option-symbol { margin:0; grid-row:span 2; width:40px; height:40px; border-radius:12px; }
+ .friend-grid h2 { font-size:1.11rem; }
+ .friend-grid label,.friend-grid p { font-size:.8rem; }
+ .friend-grid .direct label { margin-top:3px; }
+ .friend-grid .card .row,.friend-grid .card > button { grid-column:1/-1; margin-top:12px; }
+ .friend-grid .direct .option-symbol { grid-row:span 1; }
+ .friend-grid .row .btn { padding-inline:13px; }
+}
+
+
+.auth-card { width:min(470px,100%); }
+.auth-card h1 { margin-block:30px 10px; }
+.local-auth { text-align:left; font-size:.88rem; }
+.local-auth label { display:grid; gap:6px; }
+.local-auth input { font-size:1rem; }
+

@@ -3,259 +3,160 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
+import { ArrowLeft, ArrowRight, Check, Copy, Hash, Link2, Send, UserRound, Users } from 'lucide-react';
 import { useAuthStore } from '@/stores/auth';
 import { useGameStore } from '@/stores/game';
 import { useChallengeStore } from '@/stores/challenge';
 import { useSocket } from '@/hooks/useSocket';
-import type { PuzzleSize } from '@plus2/shared';
+import { SiteNav } from '@/components/SiteNav';
+import { RaceNotice } from '@/components/RaceUI';
 
-const PUZZLE_SIZES: PuzzleSize[] = ['2x2', '3x3', '4x4', '5x5'];
-const AVAILABLE_SIZES: PuzzleSize[] = ['3x3']; // Only 3x3 available for now
-
+const codeFormat = /^[A-Z0-9]{6}$/;
 function ChallengeContent() {
   const router = useRouter();
-  const searchParams = useSearchParams();
-  const joinCode = searchParams.get('code');
-  const targetUsername = searchParams.get('to');
-
+  const params = useSearchParams();
+  const code = (params.get('code') || '').trim().toUpperCase();
+  const target = (params.get('to') || '').trim();
   const { user, accessToken, _hasHydrated } = useAuthStore();
-  const { phase } = useGameStore();
+  const matchId = useGameStore(s => s.matchId);
+  const phase = useGameStore(s => s.phase);
   const { challenge, challengeError, createChallenge, cancelChallenge, joinChallenge } = useSocket();
-  const declinedBy = useChallengeStore((s) => s.declinedBy);
+  const declinedBy = useChallengeStore(s => s.declinedBy);
+  const [inviting, setInviting] = useState(false);
+  const [friend, setFriend] = useState(target);
+  const [input, setInput] = useState(code.slice(0,6));
+  const [copy, setCopy] = useState<'ready' | 'ok' | 'manual'>('ready');
+  const direct = useRef('');
+  const mounted = useRef(false);
+  const open = useRef(false);
+  const valid = codeFormat.test(input);
+  const signedIn = _hasHydrated && !!user && !!accessToken;
 
-  const [selectedSize, setSelectedSize] = useState<PuzzleSize>('3x3');
-  const [joinInput, setJoinInput] = useState(joinCode || '');
-  const [copied, setCopied] = useState(false);
-
-  // Redirect if not logged in
   useEffect(() => {
-    if (_hasHydrated && (!user || !accessToken)) {
-      router.push('/login');
-    }
-  }, [user, accessToken, router, _hasHydrated]);
+    if (!signedIn || !target || code || challenge || direct.current === target) return;
+    direct.current = target;
+    open.current = true;
+    setInviting(true);
+    createChallenge('3x3', target);
+  }, [signedIn, target, code, challenge, createChallenge]);
 
-  // Auto-join if code is in URL
   useEffect(() => {
-    if (joinCode && accessToken && !challenge) {
-      joinChallenge(joinCode);
-    }
-  }, [joinCode, accessToken, challenge, joinChallenge]);
+    if (matchId && phase !== 'match_complete') router.replace('/match');
+  }, [matchId, phase, router]);
 
-  // Direct challenge (?to=username from a profile): send it immediately.
-  const directSentRef = useRef(false);
   useEffect(() => {
-    if (targetUsername && accessToken && !challenge && !directSentRef.current) {
-      directSentRef.current = true;
-      createChallenge(selectedSize, targetUsername);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [targetUsername, accessToken]);
-
-  // Redirect to match when found
-  useEffect(() => {
-    if (phase === 'matched') {
-      router.push('/match');
-    }
-  }, [phase, router]);
-
-  // The socket now survives navigation, so leaving this page no longer
-  // implicitly cancels a pending challenge via a disconnect — do it
-  // explicitly. When the match starts, the challenge store is cleared before
-  // the /match navigation, so this is a no-op in that path.
-  useEffect(() => {
+    mounted.current = true;
     return () => {
-      if (useChallengeStore.getState().challenge) {
-        cancelChallenge();
-      }
+      mounted.current = false;
+      queueMicrotask(() => {
+        if (mounted.current) return;
+        if (open.current && !useGameStore.getState().matchId) cancelChallenge();
+        useChallengeStore.setState({ error: null, declinedBy: null });
+      });
     };
   }, [cancelChallenge]);
 
-  const handleCreateChallenge = () => {
-    createChallenge(selectedSize);
+  useEffect(() => {
+    if (challenge || challengeError || declinedBy) setInviting(false);
+    if (challengeError || declinedBy) open.current = false;
+    if (!challenge?.expiresAt) return;
+    const timer = setTimeout(() => {
+      open.current = false;
+      useChallengeStore.setState({ challenge: null, error: 'This invite expired. Create another to try again.' });
+    }, Math.max(0, challenge.expiresAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [challenge, challengeError, declinedBy]);
+
+  useEffect(() => {
+    if (!inviting) return;
+    const timeout = setTimeout(() => {
+      if (open.current) cancelChallenge();
+      useChallengeStore.getState().setError('Couldn’t connect. Check your connection and try again.');
+    }, 12000);
+    return () => clearTimeout(timeout);
+  }, [inviting, cancelChallenge]);
+
+  if (!_hasHydrated) return null;
+  if (!signedIn) return <RaceNotice icon={<Users />} title="Join a friend" detail="Sign in to join this ranked 3×3 race.">
+    <Link href={codeFormat.test(code) ? '/login?challenge=' + code : '/login'} className="btn btn-primary">Sign in <ArrowRight size={17} /></Link>
+  </RaceNotice>;
+
+  const send = (player?: string) => {
+    open.current = true;
+    setCopy('ready');
+    setInviting(true);
+    createChallenge('3x3', player);
   };
-
-  const handleCancelChallenge = () => {
-    cancelChallenge();
-  };
-
-  const handleJoinChallenge = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (joinInput.trim()) {
-      joinChallenge(joinInput.trim());
-    }
-  };
-
-  const handleCopyLink = async () => {
-    if (challenge) {
-      const link = `${window.location.origin}/challenge?code=${challenge.code}`;
-      await navigator.clipboard.writeText(link);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    }
-  };
-
-  if (!user) return null;
-
-  return (
-    <div className="min-h-screen p-8">
-      <div className="max-w-2xl mx-auto">
-        {/* Header */}
-        <header className="flex justify-between items-center mb-8">
-          <Link href="/dashboard" className="text-gray-400 hover:text-white">
-            &larr; Back to Dashboard
-          </Link>
-          <h1 className="text-2xl font-bold">Challenge Match</h1>
-          <div className="w-32" />
-        </header>
-
-        {challenge ? (
-          // Waiting for opponent
-          <div className="card text-center">
-            <h2 className="text-xl font-semibold mb-6">
-              {challenge.targetUsername ? `Challenge sent to ${challenge.targetUsername}` : 'Challenge Created'}
-            </h2>
-
-            {!challenge.targetUsername && (
-              <>
-                <div className="mb-6">
-                  <p className="text-gray-400 mb-2">Share this code with a friend:</p>
-                  <div className="text-4xl font-mono font-bold tracking-widest text-blue-400 mb-4">
-                    {challenge.code}
-                  </div>
-                  <div className="text-sm text-gray-500">
-                    Puzzle: {challenge.puzzleSize}
-                  </div>
-                </div>
-
-                <div className="mb-6">
-                  <p className="text-gray-400 mb-2">Or share this link:</p>
-                  <div className="flex gap-2 justify-center">
-                    <input
-                      type="text"
-                      readOnly
-                      value={`${typeof window !== 'undefined' ? window.location.origin : ''}/challenge?code=${challenge.code}`}
-                      className="input text-center text-sm flex-1 max-w-md"
-                    />
-                    <button
-                      onClick={handleCopyLink}
-                      className="btn btn-secondary px-4"
-                    >
-                      {copied ? 'Copied!' : 'Copy'}
-                    </button>
-                  </div>
-                </div>
-              </>
-            )}
-
-            <div className="flex items-center justify-center gap-2 text-gray-400 mb-8">
-              <span className="animate-spin">&#9696;</span>
-              <span>
-                {challenge.targetUsername
-                  ? `Waiting for ${challenge.targetUsername} to accept... (${challenge.puzzleSize})`
-                  : 'Waiting for opponent to join...'}
-              </span>
+  const url = challenge ? window.location.origin + '/challenge?code=' + challenge.code : '';
+  return <>
+    <SiteNav />
+    <main className="wrap page friend-page">
+      <Link className="text-link" href="/dashboard"><ArrowLeft size={16} /> Back to Play</Link>
+      <div className="page-heading"><div>
+        <h1>Play a friend</h1>
+        <p>Ranked 3×3 · First to 3 round wins. Both players’ ratings count.</p>
+      </div></div>
+      {challenge ? <section className="card focus-card mx-auto">
+        <span className="focus-symbol"><Users /></span>
+        <h2>{challenge.targetUsername ? 'Waiting for ' + challenge.targetUsername : 'Your invite is ready'}</h2>
+        {!challenge.targetUsername && <>
+          <p className="status-note">Send your friend the link or this six-character code.</p>
+          <div className="friend-code">{challenge.code}</div>
+          <button className="btn btn-primary" onClick={async () => {
+            try { await navigator.clipboard.writeText(url); setCopy('ok'); }
+            catch { setCopy('manual'); }
+          }}>{copy === 'ok' ? <><Check size={17} /> Copied</> : <><Copy size={17} /> Copy invite link</>}</button>
+          {copy === 'manual' && <input className="input mt-3" readOnly aria-label="Invite link" onFocus={e => e.target.select()} value={url} />}
+        </>}
+        <p className="status-note mt-5">Keep this page open. The race starts when your friend accepts. Invites last 10 minutes.</p>
+        <button className="text-link mt-3" onClick={() => { open.current = false; cancelChallenge(); }}>Cancel invite</button>
+      </section> : <>
+        {(challengeError || declinedBy) && <div role="alert" className="alert-line">
+          {challengeError || declinedBy + ' declined your invitation.'}
+        </div>}
+        <div className={'friend-grid' + (code ? ' joining' : '')}>
+          <section className="card">
+            <div className="option-symbol"><Link2 /></div>
+            <h2>Invite a friend</h2>
+            <p className="status-note">Share a private link or a code.</p>
+            <button className="btn btn-primary" disabled={inviting} onClick={() => send()}>Create invite <ArrowRight size={17} /></button>
+          </section>
+          <form className="card" onSubmit={e => {
+            e.preventDefault();
+            if (!valid || inviting) return;
+            setInviting(true);
+            joinChallenge(input);
+          }}>
+            <div className="option-symbol"><Hash /></div>
+            <h2>Join a race</h2>
+            <label htmlFor="invite">Have a code? Enter it here.</label>
+            <div className="row">
+              <input id="invite" value={input} onChange={e => setInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,6))}
+                className="input" autoCapitalize="characters" autoComplete="off" placeholder="ABC123" />
+              <button className={code ? 'btn btn-primary' : 'btn btn-secondary'} disabled={!valid || inviting}>Join race</button>
             </div>
-
-            <button
-              onClick={handleCancelChallenge}
-              className="btn bg-red-600 hover:bg-red-700"
-            >
-              Cancel Challenge
-            </button>
-          </div>
-        ) : (
-          // Create or join challenge
-          <div className="space-y-8">
-            {/* Create Challenge */}
-            <div className="card">
-              <h2 className="text-xl font-semibold mb-4">Create a Challenge</h2>
-              <p className="text-gray-400 mb-4">
-                Generate a code to share with a friend for a private match.
-              </p>
-
-              <div className="grid grid-cols-2 gap-3 mb-6">
-                {PUZZLE_SIZES.map((size) => {
-                  const isAvailable = AVAILABLE_SIZES.includes(size);
-                  return (
-                    <button
-                      key={size}
-                      onClick={() => isAvailable && setSelectedSize(size)}
-                      disabled={!isAvailable}
-                      className={`p-4 rounded-lg border-2 transition-all ${
-                        selectedSize === size && isAvailable
-                          ? 'border-blue-500 bg-blue-500/20'
-                          : isAvailable
-                          ? 'border-gray-700 hover:border-gray-600'
-                          : 'border-gray-800 opacity-50 cursor-not-allowed'
-                      }`}
-                    >
-                      <div className="text-xl font-bold">{size}</div>
-                      <div className="text-sm text-gray-400">
-                        {isAvailable ? 'Available' : 'Coming Soon'}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <button
-                onClick={handleCreateChallenge}
-                className="btn btn-primary w-full py-4 text-lg font-bold"
-              >
-                Create Challenge
-              </button>
+          </form>
+          <form className="card direct" onSubmit={e => {
+            e.preventDefault();
+            if (friend.trim() && !inviting) send(friend.trim());
+          }}>
+            <div className="option-symbol"><UserRound /></div>
+            <div><h2>Challenge by username</h2>
+              <label htmlFor="friend">Send a request to a player who’s online.</label></div>
+            <div className="row">
+              <input id="friend" className="input" placeholder="Username" value={friend}
+                autoCapitalize="none" onChange={e => setFriend(e.target.value)} maxLength={50} />
+              <button disabled={!friend.trim() || inviting} className="btn btn-secondary"><Send size={15} /> Send</button>
             </div>
-
-            {/* Join Challenge */}
-            <div className="card">
-              <h2 className="text-xl font-semibold mb-4">Join a Challenge</h2>
-              <p className="text-gray-400 mb-4">
-                Enter a code from a friend to join their match.
-              </p>
-
-              <form onSubmit={handleJoinChallenge} className="space-y-4">
-                <input
-                  type="text"
-                  value={joinInput}
-                  onChange={(e) => setJoinInput(e.target.value.toUpperCase())}
-                  placeholder="Enter challenge code"
-                  className="input text-center text-2xl font-mono tracking-widest"
-                  maxLength={6}
-                />
-
-                {declinedBy && (
-              <div className="bg-yellow-500/10 border border-yellow-600 rounded-lg p-4 mb-6">
-                <p className="text-yellow-400">{declinedBy} declined your challenge.</p>
-              </div>
-            )}
-            {challengeError && (
-                  <p className="text-red-500 text-center">{challengeError}</p>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={!joinInput.trim()}
-                  className="btn btn-primary w-full py-4 text-lg font-bold disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  Join Challenge
-                </button>
-              </form>
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
-  );
+          </form>
+        </div>
+        {inviting && <p role="status" className="status-note mt-4">Connecting…</p>}
+      </>}
+    </main>
+  </>;
 }
 
 export default function ChallengePage() {
-  return (
-    <Suspense fallback={
-      <div className="min-h-screen flex items-center justify-center">
-        <p className="text-gray-400">Loading...</p>
-      </div>
-    }>
-      <ChallengeContent />
-    </Suspense>
-  );
+  return <Suspense><ChallengeContent /></Suspense>;
 }
+

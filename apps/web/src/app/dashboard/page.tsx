@@ -139,7 +139,7 @@ export default function DashboardPage() {
     usersApi.getMe(token).then(result => {
       if (!active || result.id !== id || useAuthStore.getState().user?.id !== id) return;
       setData(result);
-      useAuthStore.getState().updateUser({ isAdmin: !!result.isAdmin, mmr: result.mmr, league: result.league as LeagueTier });
+      useAuthStore.getState().updateUser({ email: result.email || useAuthStore.getState().user?.email || '', isAdmin: !!result.isAdmin, mmr: result.mmr, league: result.league as LeagueTier });
     }).catch(() => { if (active) setData(null); });
     return () => { active = false; };
   }, [token, id]);

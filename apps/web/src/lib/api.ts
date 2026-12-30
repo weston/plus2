@@ -8,52 +8,50 @@ interface RequestOptions {
   token?: string | null;
 }
 
-// Single in-flight refresh shared across concurrent 401s, so a burst of expired
-// requests triggers exactly one refresh instead of a stampede.
-let refreshPromise: Promise<string | null> | null = null;
+export class ApiError extends Error {
+  constructor(message: string, public readonly status: number) { super(message); }
+}
 
-async function refreshAccessToken(): Promise<string | null> {
-  const { refreshToken } = useAuthStore.getState();
-  if (!refreshToken) return null;
+// Refresh is shared by the requests of a single sign-in. A late response
+// from another sign-in must never update, revoke or borrow this session.
+type Session = Pick<ReturnType<typeof useAuthStore.getState>, 'sessionId' | 'user' | 'refreshToken'>;
+const sameSession = (session: Session) => {
+  const auth = useAuthStore.getState();
+  return session.sessionId === auth.sessionId && session.user?.id === auth.user?.id;
+};
+let refreshing: { id: number; token: string; promise: Promise<string | null> } | undefined;
 
-  if (!refreshPromise) {
-    refreshPromise = (async () => {
-      try {
-        const res = await fetch(`${API_URL}/auth/refresh`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refreshToken }),
-        });
-        if (!res.ok) {
-          // 401 means the refresh token itself is invalid/expired — a real
-          // auth failure, so clear the session. Any other non-OK status (5xx,
-          // etc.) is treated as transient: keep the (still valid) session and
-          // let the caller fail/retry.
-          if (res.status === 401) {
-            useAuthStore.getState().logout();
-          }
-          return null;
-        }
-        const data = (await res.json()) as {
-          accessToken: string;
-          refreshToken: string;
-        };
-        useAuthStore.setState({
-          accessToken: data.accessToken,
-          refreshToken: data.refreshToken,
-        });
-        return data.accessToken;
-      } catch {
-        // Network/fetch threw — the refresh token may well still be valid, so
-        // do NOT log out. Return null and let the caller fail/retry.
+async function refreshAccessToken(session: Session): Promise<string | null> {
+  const { refreshToken, sessionId } = session;
+  if (!refreshToken || !sameSession(session)) return null;
+  if (refreshing && refreshing.id === sessionId && refreshing.token === refreshToken) return refreshing.promise;
+
+  const current = () => sameSession(session) && useAuthStore.getState().refreshToken === refreshToken;
+  const promise = (async () => {
+    try {
+      const response = await fetch(API_URL + '/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken }),
+      });
+      if (!response.ok) {
+        if (response.status === 401 && current()) useAuthStore.getState().logout();
         return null;
-      } finally {
-        refreshPromise = null;
       }
-    })();
+      const data = await response.json();
+      if (!current() || !data.accessToken || !data.refreshToken) return null;
+      useAuthStore.setState({ accessToken: data.accessToken, refreshToken: data.refreshToken });
+      return data.accessToken as string;
+    } catch {
+      return null;
+    }
+  })();
+  refreshing = { id: sessionId, token: refreshToken, promise };
+  try {
+    return await promise;
+  } finally {
+    if (refreshing?.promise === promise) refreshing = undefined;
   }
-
-  return refreshPromise;
 }
 
 async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
@@ -73,26 +71,34 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
     });
   };
 
+  const auth = useAuthStore.getState();
+  // A fresh OAuth callback can supply a token before updating the store.
+  const session = token && auth.accessToken === token
+    ? { sessionId: auth.sessionId, user: auth.user, refreshToken: auth.refreshToken } : null;
   let response = await doFetch(token);
 
   // If the access token expired, transparently refresh once and retry.
-  if (response.status === 401 && token) {
-    const newToken = await refreshAccessToken();
-    if (newToken) {
-      response = await doFetch(newToken);
-    }
+  if (response.status === 401 && session && sameSession(session)) {
+    const latest = useAuthStore.getState().accessToken;
+    const next = latest !== token ? latest : await refreshAccessToken(session);
+    if (next && sameSession(session)) response = await doFetch(next);
   }
+  if (session && !sameSession(session)) throw new ApiError('Account changed.', 401);
 
   if (!response.ok) {
     const error = await response.json().catch(() => ({ message: 'Request failed' }));
-    throw new Error(error.message || 'Request failed');
+    const message = Array.isArray(error?.message) ? error.message.join(' ') : error?.message;
+    throw new ApiError(message || 'Request failed', response.status);
   }
 
-  return response.json();
+  const result = await response.json() as T;
+  if (session && !sameSession(session)) throw new ApiError('Account changed.', 401);
+  return result;
 }
 
 // Auth API
 export const authApi = {
+  providers: () => request<{ google: boolean; wca: boolean }>('/auth/providers'),
   register: (email: string, username: string, password: string) =>
     request<{
       accessToken: string;
@@ -149,6 +155,7 @@ export interface UserPreferences {
 // User profile type
 export interface UserProfile {
   id: string;
+  email?: string; // Self response only.
   username: string;
   mmr: number;
   league: string;

@@ -22,6 +22,11 @@ type Provider = 'google' | 'wca';
 export class AuthController {
   constructor(private authService: AuthService) {}
 
+  @Get('providers')
+  providers() {
+    return { google: !!this.oauthConfig('google'), wca: !!this.oauthConfig('wca') };
+  }
+
   @Post('register')
   @UseGuards(AuthRateLimitGuard)
   async register(@Body() dto: RegisterDto) {

@@ -1,98 +1,147 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { usersApi } from '@/lib/api';
+import { ArrowRight, Box, Globe2, Timer } from 'lucide-react';
+import { ApiError, authApi, usersApi } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
+import { Brand } from './SiteNav';
 import type { LeagueTier } from '@plus2/shared';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
+const loopback = ['127.0.0.1', 'localhost', '[::1]'];
+const inviteKey = 'plus2-return-invite';
 
-interface AuthFormProps {
-  mode: 'login' | 'register';
+function destination() {
+  try {
+    const stored = sessionStorage.getItem(inviteKey);
+    sessionStorage.removeItem(inviteKey);
+    if (stored) {
+      const { code, expires } = JSON.parse(stored);
+      if (/^[0-9A-Z]{6}$/.test(code) && expires > Date.now()) return '/challenge?code=' + code;
+    }
+  } catch { /* Sign-in works even if storage is disabled. */ }
+  return '/dashboard';
 }
 
-export function AuthForm({ mode }: AuthFormProps) {
+export function AuthForm({ mode }: { mode: 'login' | 'register' }) {
   const router = useRouter();
   const { setAuth } = useAuthStore();
   const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+  const [local, setLocal] = useState(false);
+  const [invite, setInvite] = useState('');
+  const [providers, setProviders] = useState<{google: boolean; wca: boolean} | null>();
+  const [reload, setReload] = useState(0);
+  const started = useRef(false);
+  const active = useRef(false);
+  const register = mode === 'register';
 
-  // Handle the OAuth callback: the API redirects back with tokens in the URL.
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const at = params.get('accessToken');
-    const rt = params.get('refreshToken');
-    if (at && rt) {
-      // Strip the tokens from the URL right away so the 14-day refresh token
-      // doesn't linger in browser history or the address bar. Preserve any
-      // other query params and the hash.
+    let valid = true;
+    authApi.providers().then(result => { if (valid) setProviders(result); }).catch(e => {
+      if (!valid) return;
+      // Existing deployments predate the availability endpoint.
+      setProviders(e instanceof ApiError && e.status === 404 ? {google: true, wca: true} : null);
+    });
+    return () => { valid = false; };
+  }, [reload]);
+
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    if (process.env.NODE_ENV === 'development' && loopback.includes(location.hostname) &&
+        loopback.includes(new URL(API_BASE, location.href).hostname)) setLocal(true);
+    const params = new URLSearchParams(location.search);
+    const code = params.get('challenge')?.toUpperCase();
+    if (code && /^[0-9A-Z]{6}$/.test(code)) {
+      setInvite(code);
+      try { sessionStorage.setItem(inviteKey, JSON.stringify({ code, expires: Date.now() + 600000 })); } catch {}
+    }
+    const access = params.get('accessToken');
+    const refresh = params.get('refreshToken');
+    if (access || refresh) {
       params.delete('accessToken');
       params.delete('refreshToken');
       const qs = params.toString();
-      const cleanUrl = window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash;
-      window.history.replaceState(null, '', cleanUrl);
-
-      usersApi
-        .getMe(at)
-        .then((p) => {
-          setAuth(
-            {
-              id: p.id,
-              email: '',
-              username: p.username,
-              mmr: p.mmr,
-              league: p.league as LeagueTier,
-              createdAt: p.createdAt,
-            },
-            at,
-            rt,
-          );
-          router.push('/dashboard');
-        })
-        .catch(() => setError('Sign-in failed. Please try again.'));
-    } else if (params.get('error') === 'google') {
-      setError('Google sign-in failed. Please try again.');
-    } else if (params.get('error') === 'wca') {
-      setError('WCA sign-in failed. Please try again.');
+      history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (access && refresh) {
+      setPending(true);
+      const session = useAuthStore.getState().sessionId;
+      usersApi.getMe(access).then(p => {
+        if (!active.current || session !== useAuthStore.getState().sessionId) return;
+        setAuth({ id: p.id, email: p.email || '', username: p.username, mmr: p.mmr,
+          isAdmin: p.isAdmin, league: p.league as LeagueTier, createdAt: p.createdAt }, access, refresh);
+        router.replace(destination());
+      }).catch(() => { setPending(false); setError('Sign-in failed. Please try again.'); });
+    } else if (params.has('error') || access || refresh) {
+      setError('Sign-in failed. Please try again.');
+    }
+  }, [router, setAuth]);
 
-  return (
-    <div className="min-h-screen flex items-center justify-center p-4">
-      <div className="card w-full max-w-md">
-        <h1 className="text-3xl font-bold text-center mb-2">
-          {mode === 'login' ? 'Welcome to plus2' : 'Join plus2'}
-        </h1>
-        <p className="text-center text-gray-400 mb-8">Sign in or create an account</p>
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!local || pending) return;
+    const data = new FormData(event.currentTarget);
+    const email = String(data.get('email')).trim();
+    const password = String(data.get('password'));
+    const session = useAuthStore.getState().sessionId;
+    setPending(true);
+    setError('');
+    try {
+      const result = register ? await authApi.register(email, String(data.get('username')).trim(), password)
+        : await authApi.login(email, password);
+      if (!active.current || session !== useAuthStore.getState().sessionId) return;
+      setAuth({ ...result.user, league: result.user.league as LeagueTier }, result.accessToken, result.refreshToken);
+      router.replace(destination());
+    } catch (err) {
+      setPending(false);
+      setError(err instanceof ApiError ? err.message : 'Couldn’t connect to the local API.');
+    }
+  };
 
-        <a
-          href={`${API_BASE}/auth/google`}
-          className="btn btn-secondary w-full py-3 flex items-center justify-center gap-2"
-        >
-          <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-            <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.91c1.7-1.57 2.69-3.88 2.69-6.62z" />
-            <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.91-2.26c-.81.54-1.84.86-3.05.86-2.34 0-4.33-1.58-5.04-3.71H.96v2.33A9 9 0 0 0 9 18z" />
-            <path fill="#FBBC05" d="M3.96 10.71A5.41 5.41 0 0 1 3.68 9c0-.59.1-1.17.28-1.71V4.96H.96A9 9 0 0 0 0 9c0 1.45.35 2.82.96 4.04l3-2.33z" />
-            <path fill="#EA4335" d="M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.59A9 9 0 0 0 9 0 9 9 0 0 0 .96 4.96l3 2.33C4.67 5.16 6.66 3.58 9 3.58z" />
-          </svg>
-          Continue with Google
-        </a>
-
-        <a
-          href={`${API_BASE}/auth/wca`}
-          className="btn btn-secondary w-full py-3 mt-3 flex items-center justify-center gap-2"
-        >
-          <span className="text-base" aria-hidden="true">🧩</span>
-          Continue with WCA
-        </a>
-
-        {error && <div className="text-red-500 text-sm text-center mt-4">{error}</div>}
-
-        <p className="text-center text-xs text-gray-500 mt-6">
-          By continuing you agree to fair play. You can link your other account later in Settings.
-        </p>
-      </div>
-    </div>
-  );
+  return <main className="wrap center-screen">
+    <section className="card focus-card auth-card">
+      <Brand />
+      <h1>{invite ? 'Join your friend' : register ? 'Create an account' : 'Sign in to race'}</h1>
+      <p className="status-note">{invite ? 'Your invitation will be waiting after sign-in.' :
+        'Save your results, play friends and climb the leaderboard.'}</p>
+      {error && <p className="alert-line mt-4" role="alert">{error}</p>}
+      {pending ? <p role="status" className="muted mt-4">Signing in…</p> : <div className="stack mt-6">
+        {providers === undefined ? <p role="status" className="muted">Checking sign-in options…</p> :
+          providers === null ? <div className="status-note" role="alert">
+            <p>Couldn’t load sign-in options.</p>
+            <button className="text-link" onClick={() => { setProviders(undefined); setReload(r => r + 1); }}>Try again</button>
+          </div> : <>
+            {providers.google && <a href={API_BASE + '/auth/google'} className="btn btn-primary btn-lg">
+              <Globe2 size={18} /> Continue with Google</a>}
+            {providers.wca && <a href={API_BASE + '/auth/wca'} className="btn btn-secondary btn-lg">
+              <Box size={18} /> Continue with WCA</a>}
+            {!providers.google && !providers.wca && !local && <p className="status-note" role="alert">
+              Sign-in is unavailable right now. You can still practice without an account.
+            </p>}
+          </>}
+        {local && <form onSubmit={submit} className="local-auth stack">
+          <span className="overline muted">Local development</span>
+          {register && <label>Username<input name="username" className="input" required autoComplete="username"
+            minLength={3} maxLength={32} pattern="[A-Za-z0-9_]{3,32}" title="Use 3 to 32 letters, numbers or underscores." /></label>}
+          <label>Email<input name="email" type="email" className="input" required autoComplete="email" /></label>
+          <label>Password<input name="password" type="password" className="input" required minLength={register ? 8 : 1}
+            maxLength={128} autoComplete={register ? 'new-password' : 'current-password'} /></label>
+          <button className="btn btn-primary">{register ? 'Create local account' : 'Sign in locally'} <ArrowRight size={16} /></button>
+          <Link className="text-link" href={(register ? '/login' : '/register') + (invite ? '?challenge=' + invite : '')}>
+            {register ? 'Sign in locally' : 'Create a local account'}</Link>
+        </form>}
+      </div>}
+      <Link href="/zen?lesson=1" className="text-link mt-5"><Timer size={17} /> Try the controls as a guest</Link>
+    </section>
+  </main>;
 }
+

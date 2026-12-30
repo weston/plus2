@@ -14,6 +14,7 @@ interface AuthState {
   isLoading: boolean;
   error: string | null;
   _hasHydrated: boolean;
+  sessionId: number;
 
   setAuth: (user: User, accessToken: string, refreshToken: string) => void;
   logout: () => void;
@@ -32,9 +33,10 @@ export const useAuthStore = create<AuthState>()(
       isLoading: false,
       error: null,
       _hasHydrated: false,
+      sessionId: 0,
 
       setAuth: (user, accessToken, refreshToken) =>
-        set({ user, accessToken, refreshToken, error: null }),
+        set(s => ({ user, accessToken, refreshToken, error: null, sessionId: s.sessionId + 1 })),
 
       logout: () => {
         // Best-effort server-side revocation: bumps the user's tokenVersion so
@@ -48,7 +50,7 @@ export const useAuthStore = create<AuthState>()(
             headers: { authorization: `Bearer ${token}` },
           }).catch(() => {});
         }
-        set({ user: null, accessToken: null, refreshToken: null });
+        set(s => ({ user: null, accessToken: null, refreshToken: null, sessionId: s.sessionId + 1 }));
         // Clear in-memory app state so one account's match/queue/challenge/chat
         // can't leak into the next session on a shared machine.
         useGameStore.getState().reset();
