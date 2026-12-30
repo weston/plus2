@@ -1,5 +1,5 @@
 {
-  "installCommand": "npm install",
+  "installCommand": "npm ci --workspace=@plus2/shared --workspace=@plus2/web --no-audit --no-fund",
   "buildCommand": "npm run build -w packages/shared && npm run build -w apps/web",
   "outputDirectory": "apps/web/.next",
   "framework": "nextjs"
