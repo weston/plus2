@@ -1,6 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, MoreThan } from 'typeorm';
+import { EntityManager, Repository, SelectQueryBuilder } from 'typeorm';
+import { writeTransaction } from '../database/write';
 import { SoloSession } from './solo-session.entity';
 import { SoloSolve } from './solo-solve.entity';
 import { GhostRace } from './ghost-race.entity';
@@ -16,7 +17,6 @@ import {
   getLeagueFromRating,
   getSeedTargetTime,
   calculateGhostRatingChange,
-  LeagueTier,
 } from '@plus2/shared';
 
 const ROUNDS_PER_SESSION = 5;
@@ -83,120 +83,76 @@ export class SoloService {
     return session;
   }
 
-  async startRound(sessionId: string, roundNumber: number): Promise<SoloSolve> {
-    const session = await this.getSession(sessionId);
-    const scramble = generateScramble(session.puzzleSize);
-
-    const solve = this.solveRepository.create({
-      sessionId,
-      roundNumber,
-      scramble,
-      status: 'inspecting',
-      inspectionStartAt: new Date(),
-    });
-
-    return this.solveRepository.save(solve);
+  async startRound(sessionId: string, roundNumber: number) {
+    return this.withLock(sessionId, () => writeTransaction(this.sessionRepository.manager, async tx => {
+      const session = await tx.findOneByOrFail(SoloSession, { id: sessionId });
+      if (session.status !== 'in_progress' || roundNumber !== session.completedRounds + 1 ||
+          roundNumber > session.totalRounds) return null;
+      const existing = await tx.findOneBy(SoloSolve, { sessionId, roundNumber });
+      if (existing) return existing;
+      return tx.save(tx.create(SoloSolve, {
+        sessionId, roundNumber, scramble: generateScramble(session.puzzleSize),
+        status: 'inspecting', inspectionStartAt: new Date(),
+      }));
+    }));
   }
 
-  async startSolving(sessionId: string, roundNumber: number): Promise<void> {
-    const solve = await this.solveRepository.findOne({
-      where: { sessionId, roundNumber },
-    });
-
-    if (!solve || solve.status !== 'inspecting') return;
-
-    solve.status = 'solving';
-    solve.solveStartAt = new Date();
-    await this.solveRepository.save(solve);
+  async startSolving(sessionId: string, roundNumber: number, startMs = Date.now()) {
+    return this.withLock(sessionId, () => this.solveRepository.update(
+      { sessionId, roundNumber, status: 'inspecting' },
+      { status: 'solving', solveStartAt: new Date(startMs) },
+    ));
   }
 
-  async recordMove(
-    sessionId: string,
-    roundNumber: number,
-    move: MoveRecord,
-  ): Promise<void> {
-    // Append the move via a serialized read-modify-write. The `moves` column is
-    // `simple-json` (text), so the previous `|| ::jsonb` SQL was invalid on both
-    // sqlite and postgres; the per-(session,round) lock keeps rapid moves from
-    // clobbering each other.
-    await this.withLock(`move:${sessionId}:${roundNumber}`, async () => {
-      const solve = await this.solveRepository.findOne({
-        where: { sessionId, roundNumber },
-      });
-      if (!solve) return;
-
-      const moves = Array.isArray(solve.moves) ? solve.moves : [];
-      moves.push(move);
-      solve.moves = moves;
-      solve.moveCount = moves.length;
-      solve.status = 'solving';
-      if (!solve.solveStartAt) solve.solveStartAt = new Date();
-      await this.solveRepository.save(solve);
-    });
+  async recordMove(sessionId: string, roundNumber: number, move: MoveRecord) {
+    await this.withLock(sessionId, () => writeTransaction(this.sessionRepository.manager, async tx => {
+      const solve = await tx.findOneBy(SoloSolve, { sessionId, roundNumber });
+      if (!solve || (solve.status !== 'inspecting' && solve.status !== 'solving')) return;
+      if (solve.moves.some(m => m.seq === move.seq)) return;
+      solve.moves.push(move);
+      if (!/^[xyz]/.test(move.move)) {
+        solve.moveCount++;
+        solve.status = 'solving';
+        solve.solveStartAt ??= new Date();
+      }
+      await tx.save(solve);
+    }));
   }
 
   async recordSolveComplete(
-    sessionId: string,
-    roundNumber: number,
-    isDnf: boolean = false,
-    moves?: MoveRecord[],
-    clientTimeMs?: number,
-  ): Promise<{
-    timeMs: number | null;
-    roundNumber: number;
-    isSessionComplete: boolean;
-  } | null> {
-    // Serialize against recordMove for the same (session, round). Without the
-    // shared lock, a late move write could land after the completion save and
-    // revert the solve's status/time.
-    return this.withLock(`move:${sessionId}:${roundNumber}`, async () => {
-      const session = await this.getSession(sessionId);
-      const solve = await this.solveRepository.findOne({
-        where: { sessionId, roundNumber },
+    sessionId: string, roundNumber: number, isDnf = false,
+    moves?: MoveRecord[], clientTimeMs?: number,
+  ) {
+    return this.withLock(sessionId, () => writeTransaction(this.sessionRepository.manager, async tx => {
+      const session = await tx.findOne(SoloSession, {
+        where: { id: sessionId },
+        lock: tx.connection.options.type === 'postgres' ? { mode: 'pessimistic_write' } : undefined,
       });
-
+      if (!session) return null;
+      const solve = await tx.findOneBy(SoloSolve, { sessionId, roundNumber });
       if (!solve) return null;
-
+      const isSessionComplete = roundNumber === session.totalRounds;
+      if (solve.status === 'completed' || solve.status === 'dnf') {
+        return { timeMs: solve.timeMs, roundNumber, isSessionComplete, duplicate: true };
+      }
+      if (session.status !== 'in_progress' || roundNumber !== session.completedRounds + 1) return null;
       const now = new Date();
-
-      if (isDnf) {
-        solve.status = 'dnf';
-        solve.timeMs = null;
-      } else {
-        solve.status = 'completed';
-        solve.solveEndAt = now;
-        // Use client-provided time if available (more accurate since client tracks solve start)
-        // Fall back to server calculation if possible; otherwise leave null rather
-        // than recording a bogus 0 ms solve that would skew the average.
-        solve.timeMs = clientTimeMs ?? (solve.solveStartAt
-          ? now.getTime() - solve.solveStartAt.getTime()
-          : null);
-      }
-
-      // Store moves if provided (batch submission)
-      if (moves && moves.length > 0) {
+      const elapsed = Math.round(clientTimeMs ?? (solve.solveStartAt
+        ? now.getTime() - solve.solveStartAt.getTime() : 0));
+      const valid = !isDnf && Number.isSafeInteger(elapsed) && elapsed > 0 && elapsed <= 2147483647;
+      solve.status = valid ? 'completed' : 'dnf';
+      solve.timeMs = valid ? elapsed : null;
+      solve.solveEndAt = now;
+      if (moves?.length) {
         solve.moves = moves;
-        solve.moveCount = moves.length;
-        // Set solveStartAt based on client time if not already set
-        if (!solve.solveStartAt && clientTimeMs) {
-          solve.solveStartAt = new Date(now.getTime() - clientTimeMs);
-        }
+        solve.moveCount = moves.filter(m => !/^[xyz]/.test(m.move)).length;
+        if (valid) solve.solveStartAt ??= new Date(now.getTime() - elapsed);
       }
-
-      await this.solveRepository.save(solve);
-
-      // Update completed rounds count (never move it backwards on out-of-order/retried completions)
-      session.completedRounds = Math.max(session.completedRounds, roundNumber);
-      await this.sessionRepository.save(session);
-
-      const isSessionComplete = roundNumber >= ROUNDS_PER_SESSION;
-
-      return {
-        timeMs: solve.timeMs,
-        roundNumber,
-        isSessionComplete,
-      };
-    });
+      session.completedRounds = roundNumber;
+      await tx.save(solve);
+      await tx.save(session);
+      return { timeMs: solve.timeMs, roundNumber, isSessionComplete, duplicate: false };
+    }));
   }
 
   async completeSession(sessionId: string): Promise<{
@@ -211,6 +167,11 @@ export class SoloService {
       order: { roundNumber: 'ASC' },
     });
 
+    if (session.status === 'abandoned' || solves.length !== session.totalRounds ||
+        solves.some((s, i) => s.roundNumber !== i + 1 || !['completed', 'dnf'].includes(s.status))) {
+      throw new Error('This recording is incomplete');
+    }
+
     const solveResults = solves.map(s => ({
       round: s.roundNumber,
       timeMs: s.timeMs,
@@ -224,10 +185,9 @@ export class SoloService {
       : null;
 
     // Update session
-    session.status = 'completed';
-    session.endedAt = new Date();
-    session.averageTimeMs = averageTime;
-    await this.sessionRepository.save(session);
+    await this.sessionRepository.update({ id: sessionId, status: 'in_progress' }, {
+      status: 'completed', endedAt: new Date(), averageTimeMs: averageTime,
+    });
 
     return {
       solves: solveResults,
@@ -247,101 +207,47 @@ export class SoloService {
     );
   }
 
-  // Get a random completed session to use as ghost opponent in matchmaking
-  // Excludes sessions the user has already played against
-  /**
-   * Every scramble-set identity this user has already been exposed to:
-   * matches they played, ghosts they raced (any exposure counts — races are
-   * persisted on finish AND abandon), and ghost sessions they own (their own
-   * recordings + race snapshots).
-   */
-  async getSeenScrambleSetIds(userId: string): Promise<string[]> {
-    const seen = new Set<string>();
+  // Counts, direct challenges and automatic matching use exactly the same
+  // definition. Older snapshots may have no average, no children, or gaps.
+  private playableRecordings() {
+    return this.sessionRepository.createQueryBuilder('session')
+      .where("session.status = 'completed'")
+      .andWhere('session.total_rounds > 0 AND session.completed_rounds = session.total_rounds')
+      .andWhere(`session.total_rounds = (SELECT COUNT(*) FROM solo_solves s
+        WHERE s.session_id = session.id AND s.round_number BETWEEN 1 AND session.total_rounds
+          AND TRIM(s.scramble) <> ''
+          AND (s.status = 'dnf' OR (s.status = 'completed' AND s.time_ms > 0)))`)
+      .andWhere(`EXISTS (SELECT 1 FROM solo_solves s WHERE s.session_id = session.id
+        AND s.status = 'completed' AND s.time_ms > 0)`);
+  }
 
-    const own = await this.sessionRepository
-      .createQueryBuilder('session')
-      .select('DISTINCT session.scrambleSetId', 'sid')
-      .where('session.userId = :userId', { userId })
-      .andWhere('session.scrambleSetId IS NOT NULL')
-      .getRawMany<{ sid: string }>();
-    own.forEach((r) => seen.add(r.sid));
+  private availableRecordings(racerId: string, puzzleSize: PuzzleSize) {
+    return this.playableRecordings()
+      .andWhere('session.puzzleSize = :puzzleSize AND session.userId <> :racerId', { puzzleSize, racerId })
+      .andWhere(`NOT EXISTS (SELECT 1 FROM ghost_races r
+        JOIN solo_sessions source ON source.id = r.ghost_session_id
+        WHERE r.racer_id = :racerId AND (r.ghost_session_id = session.id
+          OR source.scramble_set_id = session.scramble_set_id))`)
+      .andWhere(`NOT EXISTS (SELECT 1 FROM matches m WHERE
+        (m.player1_id = :racerId OR m.player2_id = :racerId) AND m.scramble_set_id = session.scramble_set_id)`)
+      .andWhere(`NOT EXISTS (SELECT 1 FROM solo_sessions own WHERE
+        own.user_id = :racerId AND own.scramble_set_id = session.scramble_set_id)`);
+  }
 
-    const played = await this.matchRepository
-      .createQueryBuilder('m')
-      .select('DISTINCT m.scrambleSetId', 'sid')
-      .where('(m.player1Id = :userId OR m.player2Id = :userId)', { userId })
-      .andWhere('m.scrambleSetId IS NOT NULL')
-      .getRawMany<{ sid: string }>();
-    played.forEach((r) => seen.add(r.sid));
-
-    const raced = await this.ghostRaceRepository
-      .createQueryBuilder('gr')
-      .innerJoin(SoloSession, 'gs', 'gs.id = gr.ghostSessionId')
-      .select('DISTINCT gs.scrambleSetId', 'sid')
-      .where('gr.racerId = :userId', { userId })
-      .andWhere('gs.scrambleSetId IS NOT NULL')
-      .getRawMany<{ sid: string }>();
-    raced.forEach((r) => seen.add(r.sid));
-
-    return [...seen];
+  private async pickRecording(query: SelectQueryBuilder<SoloSession>) {
+    // Pick before joining children so the random ordering is per recording.
+    const choice = await query.select('session.id').orderBy('RANDOM()').limit(1).getOne();
+    if (!choice) return null;
+    return this.sessionRepository.findOne({ where: { id: choice.id }, relations: ['solves'] });
   }
 
   async getRandomGhostSession(
-    puzzleSize: PuzzleSize,
-    excludeUserId: string,
-    aroundMmr: number,
-    mmrRange: number,
-    seenSetIds: string[],
-  ): Promise<SoloSession | null> {
-    // Get IDs of ghost sessions this user has already played
-    const playedRaces = await this.ghostRaceRepository.find({
-      where: { racerId: excludeUserId },
-      select: ['ghostSessionId'],
-    });
-
-    const playedSessionIds = playedRaces.map(r => r.ghostSessionId);
-
-    // First, get just the session ID with RANDOM() ordering
-    // PostgreSQL doesn't allow ORDER BY RANDOM() with SELECT DISTINCT when using joins
-    const idQuery = this.sessionRepository
-      .createQueryBuilder('session')
-      .select('session.id')
-      .where('session.puzzleSize = :puzzleSize', { puzzleSize })
-      .andWhere('session.status = :status', { status: 'completed' })
-      .andWhere('session.userId != :excludeUserId', { excludeUserId });
-
-    // Exclude already-played ghost sessions
-    if (playedSessionIds.length > 0) {
-      idQuery.andWhere('session.id NOT IN (:...playedSessionIds)', { playedSessionIds });
-    }
-
-    // NEVER offer scrambles the user has already seen — a ghost whose
-    // scramble set is in the user's seen list is permanently ineligible,
-    // no matter whose recording it is.
-    if (seenSetIds.length > 0) {
-      idQuery.andWhere(
-        '(session.scrambleSetId IS NULL OR session.scrambleSetId NOT IN (:...seenSetIds))',
-        { seenSetIds },
-      );
-    }
-
-    idQuery.andWhere('session.mmrAtRecording BETWEEN :minMmr AND :maxMmr', {
-      minMmr: aroundMmr - mmrRange,
-      maxMmr: aroundMmr + mmrRange,
-    });
-
-    idQuery.orderBy('RANDOM()').limit(1);
-
-    const result = await idQuery.getRawOne();
-    if (!result) {
-      return null;
-    }
-
-    // Now load the full session with relations
-    return this.sessionRepository.findOne({
-      where: { id: result.session_id },
-      relations: ['solves'],
-    });
+    puzzleSize: PuzzleSize, racerId: string, aroundMmr: number, mmrRange: number,
+  ) {
+    return this.pickRecording(this.availableRecordings(racerId, puzzleSize)
+      .andWhere('session.mmrAtRecording BETWEEN :minMmr AND :maxMmr', {
+        minMmr: aroundMmr - mmrRange, maxMmr: aroundMmr + mmrRange,
+      }));
   }
 
   async getUserSessions(
@@ -364,113 +270,24 @@ export class SoloService {
    * Get the count of ghost recordings for a user
    */
   async getUserGhostRecordingCount(userId: string): Promise<number> {
-    return this.sessionRepository.count({
-      where: { userId, status: 'completed' },
-    });
+    return this.playableRecordings().andWhere('session.userId = :userId', { userId }).getCount();
   }
 
-  /**
-   * Get count of available (unplayed) ghost sessions from a specific user
-   */
-  async getAvailableGhostCountFromUser(
-    racerId: string,
-    ghostUserId: string,
-    puzzleSize: PuzzleSize,
-  ): Promise<number> {
-    // Get IDs of ghost sessions the racer has already played
-    const playedRaces = await this.ghostRaceRepository.find({
-      where: { racerId },
-      select: ['ghostSessionId'],
-    });
-
-    const playedSessionIds = playedRaces.map(r => r.ghostSessionId);
-
-    const query = this.sessionRepository
-      .createQueryBuilder('session')
-      .where('session.userId = :ghostUserId', { ghostUserId })
-      .andWhere('session.puzzleSize = :puzzleSize', { puzzleSize })
-      .andWhere('session.status = :status', { status: 'completed' });
-
-    if (playedSessionIds.length > 0) {
-      query.andWhere('session.id NOT IN (:...playedSessionIds)', { playedSessionIds });
-    }
-
-    return query.getCount();
+  async getAvailableGhostCountFromUser(racerId: string, ghostUserId: string, puzzleSize: PuzzleSize) {
+    return this.availableRecordings(racerId, puzzleSize)
+      .andWhere('session.userId = :ghostUserId', { ghostUserId }).getCount();
   }
 
-  /**
-   * Find a ghost session from a specific user to race against
-   */
-  async findGhostFromUser(
-    racerId: string,
-    ghostUserId: string,
-    puzzleSize: PuzzleSize,
-  ): Promise<{
-    ghostSession: SoloSession;
-    ghostUser: {
-      id: string;
-      username: string;
-      country: string | null;
-      gamesPlayed: number;
-      gamesWon: number;
-      cubeColors?: Record<string, string> | null;
-      cubeLogo?: string | null;
-    };
-    isOldGhost: boolean;
-  } | null> {
-    // Get IDs of ghost sessions the racer has already played
-    const playedRaces = await this.ghostRaceRepository.find({
-      where: { racerId },
-      select: ['ghostSessionId'],
-    });
+  async findGhostFromUser(racerId: string, ghostUserId: string, puzzleSize: PuzzleSize) {
+    const recording = await this.pickRecording(this.availableRecordings(racerId, puzzleSize)
+      .andWhere('session.userId = :ghostUserId', { ghostUserId }));
+    return this.describeRecording(recording);
+  }
 
-    const playedSessionIds = playedRaces.map(r => r.ghostSessionId);
-    const seenSetIds = await this.getSeenScrambleSetIds(racerId);
-
-    // First, get just the session ID with RANDOM() ordering
-    // PostgreSQL doesn't allow ORDER BY RANDOM() with SELECT DISTINCT when using joins
-    const idQuery = this.sessionRepository
-      .createQueryBuilder('session')
-      .select('session.id')
-      .where('session.userId = :ghostUserId', { ghostUserId })
-      .andWhere('session.puzzleSize = :puzzleSize', { puzzleSize })
-      .andWhere('session.status = :status', { status: 'completed' });
-
-    if (playedSessionIds.length > 0) {
-      idQuery.andWhere('session.id NOT IN (:...playedSessionIds)', { playedSessionIds });
-    }
-
-    // Never offer scrambles the racer has already seen.
-    if (seenSetIds.length > 0) {
-      idQuery.andWhere(
-        '(session.scrambleSetId IS NULL OR session.scrambleSetId NOT IN (:...seenSetIds))',
-        { seenSetIds },
-      );
-    }
-
-    idQuery.orderBy('RANDOM()').limit(1);
-
-    const result = await idQuery.getRawOne();
-    if (!result) {
-      return null;
-    }
-
-    // Now load the full session with relations
-    const ghostSession = await this.sessionRepository.findOne({
-      where: { id: result.session_id },
-      relations: ['solves'],
-    });
-
-    if (!ghostSession) {
-      return null;
-    }
-
+  private async describeRecording(ghostSession: SoloSession | null) {
+    if (!ghostSession) return null;
+    const { userId: ghostUserId, puzzleSize } = ghostSession;
     const ghostUser = await this.usersService.findById(ghostUserId);
-    if (!ghostUser) {
-      return null;
-    }
-
-    // Get ghost user's stats for this puzzle size
     const ghostStats = await this.usersService.getPuzzleStats(ghostUserId, puzzleSize);
 
     const ghostAge = Date.now() - ghostSession.createdAt.getTime();
@@ -498,67 +315,13 @@ export class SoloService {
   /**
    * Find a ghost session to race against, matched by skill level
    */
-  async findGhostToRace(
-    userId: string,
-    puzzleSize: PuzzleSize,
-  ): Promise<{
-    ghostSession: SoloSession;
-    ghostUser: {
-      id: string;
-      username: string;
-      country: string | null;
-      gamesPlayed: number;
-      gamesWon: number;
-      cubeColors?: Record<string, string> | null;
-      cubeLogo?: string | null;
-    };
-    isOldGhost: boolean;
-  } | null> {
-    const userStats = await this.usersService.getPuzzleStats(userId, puzzleSize);
-    const seenSetIds = await this.getSeenScrambleSetIds(userId);
-
-    // Tiered selection: a ghost close to the user's rating first, then a
-    // wider band. Beyond that there is deliberately NO fallback — the caller
-    // sends the player to record their own ao5 (a fresh ghost) instead.
-    let ghostSession = await this.getRandomGhostSession(
-      puzzleSize, userId, userStats.mmr, GHOST_CLOSE_MMR_RANGE, seenSetIds,
-    );
-    if (!ghostSession) {
-      ghostSession = await this.getRandomGhostSession(
-        puzzleSize, userId, userStats.mmr, GHOST_WIDE_MMR_RANGE, seenSetIds,
-      );
+  async findGhostToRace(userId: string, puzzleSize: PuzzleSize) {
+    const stats = await this.usersService.getPuzzleStats(userId, puzzleSize);
+    for (const range of [GHOST_CLOSE_MMR_RANGE, GHOST_WIDE_MMR_RANGE]) {
+      const match = await this.getRandomGhostSession(puzzleSize, userId, stats.mmr, range);
+      if (match) return this.describeRecording(match);
     }
-
-    if (!ghostSession) {
-      return null;
-    }
-
-    // Load ghost user info
-    const ghostUser = await this.usersService.findById(ghostSession.userId);
-    if (!ghostUser) {
-      return null;
-    }
-
-    // Get ghost user's stats for this puzzle size
-    const ghostStats = await this.usersService.getPuzzleStats(ghostSession.userId, puzzleSize);
-
-    // Check if ghost is old (more than 1 week)
-    const ghostAge = Date.now() - ghostSession.createdAt.getTime();
-    const isOldGhost = ghostAge > GHOST_AGE_LIMIT_MS;
-
-    return {
-      ghostSession,
-      ghostUser: {
-        id: ghostUser.id,
-        username: ghostUser.username,
-        country: ghostUser.country || null,
-        gamesPlayed: ghostStats?.gamesPlayed || 0,
-        gamesWon: ghostStats?.gamesWon || 0,
-        cubeColors: ghostUser.preferences?.cubeColors ?? null,
-        cubeLogo: ghostUser.preferences?.cubeLogo ?? null,
-      },
-      isOldGhost,
-    };
+    return null;
   }
 
   /**
@@ -590,59 +353,63 @@ export class SoloService {
     }>,
     scrambleSetId?: string | null,
   ): Promise<void> {
-    const valid = solves.filter((s) => s.scramble);
-    if (valid.length === 0) return;
-
-    const session = this.sessionRepository.create({
-      userId,
-      puzzleSize,
-      totalRounds: valid.length,
-      completedRounds: valid.length,
-      status: 'completed',
-      startedAt: new Date(),
-      endedAt: new Date(),
-      mmrAtRecording: mmr,
-      // Inherit the source's scramble-set identity (match or raced ghost);
-      // a missing id means these scrambles are their own new lineage.
-      scrambleSetId: scrambleSetId ?? uuidv4(),
-    });
-    await this.sessionRepository.save(session);
-
-    // Dates can arrive as Date objects or (from some drivers) strings.
-    const toMs = (v: unknown): number | null => {
-      if (v == null) return null;
-      if (typeof v === 'number') return v;
-      const t = new Date(v as string | Date).getTime();
-      return Number.isNaN(t) ? null : t;
-    };
-
-    const entities = valid.map((s) => {
-      const inspMs = toMs(s.inspectionStartAt);
-      // Normalize per-move timing to inspection-relative tMs — the field the
-      // ghost replay actually plays back. Match-recorded moves only carry an
-      // ABSOLUTE clientTs (solveStart + offset); without this conversion a
-      // ghost snapshotted from a ranked match replays with fabricated timing.
-      const moves = (s.moves || []).map((m) => {
-        if (typeof m.tMs === 'number') return m;
-        if (typeof m.clientTs === 'number' && m.clientTs > 1e10 && inspMs != null) {
-          return { ...m, tMs: Math.max(0, m.clientTs - inspMs) };
-        }
-        return m;
+    const valid = [...solves].sort((a, b) => a.roundNumber - b.roundNumber);
+    if (valid.some((s, i) => !s.scramble?.trim() || s.roundNumber !== i + 1)) return;
+    const times = valid.flatMap(s => s.timeMs != null && s.timeMs > 0 ? [s.timeMs] : []);
+    if (!times.length) return;
+    await writeTransaction(this.sessionRepository.manager, async tx => {
+      const session = tx.create(SoloSession, {
+        averageTimeMs: Math.round(times.reduce((sum, t) => sum + t, 0) / times.length),
+        userId,
+        puzzleSize,
+        totalRounds: valid.length,
+        completedRounds: valid.length,
+        status: 'completed',
+        startedAt: new Date(),
+        endedAt: new Date(),
+        mmrAtRecording: mmr,
+        // Inherit the source's scramble-set identity (match or raced ghost);
+        // a missing id means these scrambles are their own new lineage.
+        scrambleSetId: scrambleSetId ?? uuidv4(),
       });
+      await tx.save(session);
 
-      return this.solveRepository.create({
-        sessionId: session.id,
-        roundNumber: s.roundNumber,
-        scramble: s.scramble,
-        status: s.timeMs != null ? 'completed' : 'dnf',
-        timeMs: s.timeMs ?? null,
-        moves,
-        moveCount: moves.length,
-        inspectionStartAt: s.inspectionStartAt ?? undefined,
-        solveStartAt: s.solveStartAt ?? undefined,
+      // Dates can arrive as Date objects or (from some drivers) strings.
+      const toMs = (v: unknown): number | null => {
+        if (v == null) return null;
+        if (typeof v === 'number') return v;
+        const t = new Date(v as string | Date).getTime();
+        return Number.isNaN(t) ? null : t;
+      };
+
+      const entities = valid.map((s) => {
+        const inspMs = toMs(s.inspectionStartAt);
+        // Normalize per-move timing to inspection-relative tMs — the field the
+        // ghost replay actually plays back. Match-recorded moves only carry an
+        // ABSOLUTE clientTs (solveStart + offset); without this conversion a
+        // ghost snapshotted from a ranked match replays with fabricated timing.
+        const moves = (s.moves || []).map((m) => {
+          if (typeof m.tMs === 'number') return m;
+          if (typeof m.clientTs === 'number' && m.clientTs > 1e10 && inspMs != null) {
+            return { ...m, tMs: Math.max(0, m.clientTs - inspMs) };
+          }
+          return m;
+        });
+
+        return tx.create(SoloSolve, {
+          sessionId: session.id,
+          roundNumber: s.roundNumber,
+          scramble: s.scramble,
+          status: s.timeMs != null ? 'completed' : 'dnf',
+          timeMs: s.timeMs ?? null,
+          moves,
+          moveCount: moves.filter(m => !/^[xyz]/.test(m.move)).length,
+          inspectionStartAt: s.inspectionStartAt ?? undefined,
+          solveStartAt: s.solveStartAt ?? undefined,
+        });
       });
+      await tx.save(entities);
     });
-    await this.solveRepository.save(entities);
   }
 
   /**
@@ -697,108 +464,83 @@ export class SoloService {
     return this.buildSeedGhost(puzzleSize, stats.mmr);
   }
 
-  /**
-   * Calculate race result after completing all rounds.
-   *
-   * Ranked-ghost rating model (see design): the RACER gains/loses MMR at a
-   * reduced rate (GHOST_K_MULTIPLIER) against the ghost's MMR at recording time,
-   * and it counts as a ranked game (provisional-aware). The ghost OWNER is
-   * frozen — racing a recording never changes the owner's rating. `ghostUserId`
-   * and `isOldGhost` are retained for record-keeping (saveGhostRace).
-   */
-  async calculateGhostRaceResult(
-    oderId: string,
-    puzzleSize: PuzzleSize,
-    userTimes: (number | null)[],
-    ghostTimes: (number | null)[],
-    ghostMmrAtRecording: number,
-    ghostUserId: string,
-    isOldGhost: boolean,
-  ): Promise<{
-    userWins: number;
-    ghostWins: number;
-    userWon: boolean;
-    mmrBefore: number;
-    mmrDelta: number;
-    newMmr: number;
-    newLeague: string;
-  }> {
-    // Count wins
-    let userWins = 0;
-    let ghostWins = 0;
+  // A race ID is generated on the server. Recording a result, crediting
+  // solves, and changing the racer's rating must commit or roll back together.
+  async settleGhostRace(input: {
+    raceId: string; racerId: string; puzzleSize: PuzzleSize; ghostSessionId: string;
+    userTimes: (number | null)[]; abandoned: boolean;
+  }) {
+    const { racerId, puzzleSize, ghostSessionId, raceId, abandoned } = input;
+    return writeTransaction(this.ghostRaceRepository.manager, async tx => {
+      await this.usersService.lockStats(tx, racerId);
+      const previous = await tx.findOneBy(GhostRace, { id: raceId, racerId });
+      if (previous) return this.result(previous);
 
-    for (let i = 0; i < userTimes.length; i++) {
-      const userTime = userTimes[i];
-      const ghostTime = ghostTimes[i];
+      const session = await tx.findOneOrFail(SoloSession, {
+        where: { id: ghostSessionId, puzzleSize, status: 'completed' }, relations: ['solves'],
+      });
+      const creditedSet = session.scrambleSetId ?? session.id;
+      const duplicate = await tx.createQueryBuilder(GhostRace, 'race')
+        .innerJoin('race.ghostSession', 'source')
+        .where('race.racerId = :racerId', { racerId })
+        .andWhere('(source.id = :ghostSessionId OR source.scrambleSetId = :creditedSet)',
+          { ghostSessionId, creditedSet })
+        .getExists();
+      if (duplicate || session.userId === racerId) throw new ConflictException('Already raced this recording');
 
-      if (userTime === null && ghostTime === null) {
-        // Both DNF, no winner
-      } else if (userTime === null) {
-        ghostWins++;
-      } else if (ghostTime === null) {
-        userWins++;
-      } else if (userTime < ghostTime) {
-        userWins++;
-      } else if (ghostTime < userTime) {
-        ghostWins++;
+      const ghostTimes = session.solves.sort((a,b) => a.roundNumber - b.roundNumber).map(s => s.timeMs);
+      if (!ghostTimes.length || ghostTimes.length !== session.totalRounds ||
+          input.userTimes.length > ghostTimes.length || (!abandoned && input.userTimes.length !== ghostTimes.length)) {
+        throw new ConflictException('Incomplete race');
       }
-      // Equal times = no winner for that round
-    }
+      const racerTimes = ghostTimes.map((_, i) => input.userTimes[i] ?? null);
+      let racerScore = 0, ghostScore = 0;
+      for (const [i, time] of racerTimes.entries()) {
+        const other = ghostTimes[i];
+        const win = time != null && (other == null || time < other);
+        if (win) racerScore++;
+        else if (other != null && (time == null || other < time)) ghostScore++;
+        if (time != null) await this.usersService.incrementSolveStats(racerId, puzzleSize, win, time, tx);
+      }
+      const racerWon = !abandoned && racerScore > ghostScore;
+      const draw = !abandoned && racerScore === ghostScore;
+      const stats = await this.usersService.getPuzzleStats(racerId, puzzleSize, tx);
+      const before = stats.mmr;
+      const ghostMmrAtRecording = session.mmrAtRecording ?? 1000;
+      const delta = calculateGhostRatingChange(
+        before, ghostMmrAtRecording, draw ? 0.5 : racerWon ? 1 : 0, stats.isProvisional,
+      );
+      const after = Math.max(0, before + delta);
+      await this.usersService.updateRatingDirect(racerId, puzzleSize, after, racerWon, tx);
+      const row = tx.create(GhostRace, {
+        id: raceId, racerId, ghostSessionId, puzzleSize, ghostUserId: session.userId,
+        abandoned, racerScore, ghostScore, racerWon, creditedSet,
+        racerMmrBefore: before, racerMmrAfter: after, racerLeagueAfter: getLeagueFromRating(after),
+        isOldGhost: Date.now() - session.createdAt.getTime() > GHOST_AGE_LIMIT_MS,
+        ghostMmrAtRecording, racerTimes, ghostTimes,
+      });
+      await this.saveGhostRace(row, tx);
+      return this.result(row);
+    });
+  }
 
-    const isDraw = userWins === ghostWins;
-    const userWon = userWins > ghostWins;
-    const userStats = await this.usersService.getPuzzleStats(oderId, puzzleSize);
-    const mmrBefore = userStats.mmr;
+  async getSettledResult(racerId: string, raceId: string) {
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(raceId)) return null;
+    const row = await this.ghostRaceRepository.findOneBy({ id: raceId, racerId });
+    return row ? this.result(row) : null;
+  }
 
-    // Reduced-K, provisional-aware change vs the ghost's recorded MMR.
-    // Draw counts as a half-point.
-    const actualScore = isDraw ? 0.5 : userWon ? 1 : 0;
-    const mmrDelta = calculateGhostRatingChange(
-      mmrBefore,
-      ghostMmrAtRecording,
-      actualScore,
-      userStats.isProvisional,
-    );
-    const newMmr = Math.max(0, mmrBefore + mmrDelta);
-
-    // Apply as a ranked game (updates league, games played/won, provisional).
-    // The ghost owner is intentionally NOT updated.
-    await this.usersService.updateRatingDirect(oderId, puzzleSize, newMmr, userWon);
-
-    const newLeague = getLeagueFromRating(newMmr);
-
+  private result(row: GhostRace) {
     return {
-      userWins,
-      ghostWins,
-      userWon,
-      mmrBefore,
-      mmrDelta,
-      newMmr,
-      newLeague,
+      userWins: row.racerScore, ghostWins: row.ghostScore, userWon: row.racerWon,
+      outcome: row.outcome, abandoned: row.abandoned, mmrBefore: row.racerMmrBefore,
+      mmrDelta: row.racerMmrAfter - row.racerMmrBefore, newMmr: row.racerMmrAfter,
+      newLeague: row.racerLeagueAfter,
     };
   }
 
-  /**
-   * Save a completed ghost race to the database
-   */
-  async saveGhostRace(data: {
-    racerId: string;
-    ghostSessionId: string;
-    ghostUserId: string;
-    puzzleSize: PuzzleSize;
-    racerScore: number;
-    ghostScore: number;
-    racerWon: boolean;
-    racerMmrBefore: number;
-    racerMmrAfter: number;
-    racerLeagueAfter: LeagueTier;
-    ghostMmrAtRecording: number;
-    isOldGhost: boolean;
-    racerTimes: (number | null)[];
-    ghostTimes: (number | null)[];
-  }): Promise<GhostRace> {
-    const ghostRace = this.ghostRaceRepository.create(data);
-    return this.ghostRaceRepository.save(ghostRace);
+  private async saveGhostRace(row: GhostRace, tx: EntityManager) {
+    return tx.insert(GhostRace, row);
   }
 
   /**

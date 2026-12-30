@@ -8,6 +8,7 @@ import {
   ConnectedSocket,
   MessageBody,
 } from '@nestjs/websockets';
+import { randomUUID } from 'node:crypto';
 import { Server, Socket } from 'socket.io';
 import { JwtService } from '@nestjs/jwt';
 import { forwardRef, Inject, Optional } from '@nestjs/common';
@@ -16,7 +17,7 @@ import { MatchesService } from '../matches/matches.service';
 import { SoloService } from '../solo/solo.service';
 import { ChatService, CHAT_MAX_LENGTH } from '../chat/chat.service';
 import { UsersService } from '../users/users.service';
-import { PuzzleSize, PUZZLE_SIZES, INSPECTION_DURATION_MS, RANKED_HUMAN_WAIT_MS } from '@plus2/shared';
+import { PuzzleSize, PUZZLE_SIZES, INSPECTION_DURATION_MS } from '@plus2/shared';
 
 interface AuthenticatedSocket extends Socket {
   userId?: string;
@@ -25,6 +26,15 @@ interface AuthenticatedSocket extends Socket {
   playerNumber?: 1 | 2;
   soloSessionId?: string;
   ghostRaceId?: string;
+  startingSession?: boolean;
+  identifiedRounds?: boolean;
+  leftPage?: boolean;
+}
+
+interface ResumableRound {
+  disconnectTimer?: NodeJS.Timeout;
+  roundMessage?: { round: number; inspectionStartsAt: number; [key: string]: unknown };
+  resultMessage?: { round: number; [key: string]: unknown };
 }
 
 // Unique ID for each solve in a match (matchId:round)
@@ -47,12 +57,6 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
 
   // 10 minute solve timeout
   private readonly SOLVE_TIMEOUT_MS = 10 * 60 * 1000;
-
-  // The ranked ghost fallback is currently orchestrated client-side (the queue
-  // page leaves the queue and starts a ghost race after the human-wait window),
-  // which avoids reconnection edge cases. This server-side fallback is kept,
-  // gated off, for a future fully-server-driven unification.
-  private readonly SERVER_GHOST_FALLBACK = false;
 
   // Map matchId -> match state (stores userIds, not socket refs which can become stale)
   private activeMatches: Map<
@@ -116,22 +120,27 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   // Active solo recording sessions (sessionId -> session state)
   private activeSoloSessions: Map<
     string,
-    {
+    ResumableRound & {
       userId: string;
       currentRound: number;
       totalRounds: number;
       inspectionTimer?: NodeJS.Timeout;
       solveTimeout?: NodeJS.Timeout;
       solveStartedAt?: number;
-      solveStartedAtMono?: number; // monotonic — durations only
+      solveStartedAtMono?: number;
+      inspectionStart?: number;
+      phase?: 'starting' | 'active' | 'saving' | 'result';
+      nextRoundTimer?: NodeJS.Timeout;
     }
   > = new Map();
 
   // Active ghost races (raceId -> race state)
   private activeGhostRaces: Map<
     string,
-    {
-      oderId: string;
+    ResumableRound & {
+      racerId: string;
+      abandoned?: boolean;
+      retries?: number;
       puzzleSize: PuzzleSize;
       ghostSessionId: string;
       ghostUserId: string;
@@ -215,17 +224,6 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
         continue;
       }
 
-      // 2. Ghost fallback: anyone who's waited past the human window gets a
-      //    ghost (real, else synthetic seed) so there's always an opponent.
-      if (!this.SERVER_GHOST_FALLBACK || !this.soloService) continue;
-      const stale = this.matchmakingService.getStaleEntries(size, RANKED_HUMAN_WAIT_MS);
-      for (const entry of stale) {
-        const socket = socketsMap?.get(entry.socketId) as AuthenticatedSocket | undefined;
-        // Take them out of the queue regardless; skip if the socket is gone/busy.
-        this.matchmakingService.removeFromQueue(entry.userId);
-        if (!socket || socket.matchId || socket.ghostRaceId || socket.soloSessionId) continue;
-        await this.startGhostFallback(socket, entry, size);
-      }
     }
   }
 
@@ -245,6 +243,9 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       const payload = this.jwtService.verify(token);
       socket.userId = payload.sub;
       socket.username = payload.username;
+      socket.on('disconnecting', reason => {
+        socket.leftPage = reason === 'client namespace disconnect';
+      });
 
       // Check if user has an active match and rejoin them
       await this.attachAndResyncMatch(socket);
@@ -466,15 +467,19 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       this.matchmakingService.removeFromQueue(socket.userId);
     }
 
-    // Handle ghost race disconnect - treat as abandon (forfeit)
-    if (socket.ghostRaceId && socket.userId) {
-      // Call abandon handler to properly record the loss
-      this.handleGhostRaceAbandon(socket);
-    }
-
-    // Handle solo session disconnect - just abandon (no MMR impact)
-    if (socket.soloSessionId && socket.userId && this.soloService) {
-      this.handleSoloAbandon(socket);
+    // A transient transport drop gets a short grace period. Leaving the page
+    // or pressing Resign still closes the session immediately.
+    const race = socket.ghostRaceId && this.activeGhostRaces.get(socket.ghostRaceId);
+    const solo = socket.soloSessionId && this.activeSoloSessions.get(socket.soloSessionId);
+    const session = race || solo;
+    if (session) {
+      const close = () => {
+        if (race) void this.handleGhostRaceAbandon(socket);
+        if (solo) void this.handleSoloAbandon(socket).catch(() => {});
+      };
+      if (!socket.leftPage && socket.identifiedRounds) {
+        session.disconnectTimer = setTimeout(close, 20000);
+      } else close();
     }
 
     // Handle match disconnect - notify opponent if they're still connected.
@@ -1236,17 +1241,55 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   // SOLO MODE HANDLERS
   // ==========================================================================
 
+  @SubscribeMessage('recording_resume')
+  async resumeRecording(@ConnectedSocket() socket: AuthenticatedSocket,
+    @MessageBody() data: { mode: 'race' | 'solo'; id: string; round: number; phase: string }) {
+    if (!socket.userId || !data?.id || socket.matchId || socket.ghostRaceId || socket.soloSessionId) return;
+    const race = data.mode === 'race' ? this.activeGhostRaces.get(data.id) : undefined;
+    const solo = data.mode === 'solo' ? this.activeSoloSessions.get(data.id) : undefined;
+    const state = race ?? solo;
+    const owner = race?.racerId ?? solo?.userId;
+    if (!state?.disconnectTimer || owner !== socket.userId || race?.abandoned) {
+      // A result may already have been committed just before transport loss.
+      if (data.mode === 'race') {
+        const result = await this.soloService?.getSettledResult(socket.userId, data.id);
+        if (result) {
+          socket.emit('ghost_race_end', { raceId: data.id, ...result });
+          return;
+        }
+      }
+      socket.emit('error', { code: 'SESSION_ENDED', message: 'The session ended while you were offline. Check your profile for results.' });
+      return;
+    }
+    clearTimeout(state.disconnectTimer);
+    state.disconnectTimer = undefined;
+    socket.identifiedRounds = true;
+    if (race) socket.ghostRaceId = data.id;
+    else socket.soloSessionId = data.id;
+    const prefix = race ? 'ghost_race' : 'solo';
+    if (state.roundMessage && state.currentRound !== data.round) {
+      socket.emit(prefix + '_round_start', state.roundMessage);
+    }
+    if (state.resultMessage && data.phase !== 'round_complete') {
+      socket.emit(prefix + '_solve_result', state.resultMessage);
+    } else if (!state.resultMessage && state.solveStartedAt != null) {
+      socket.emit(prefix + '_inspection_end', { solveStartsAt: state.solveStartedAt, round: state.currentRound });
+    }
+    socket.emit('recording_resumed', { id: data.id, round: state.currentRound });
+    if (race && race.currentRound === 0) await this.startGhostRaceRound(data.id);
+  }
+
   @SubscribeMessage('solo_start')
   async handleSoloStart(
     @ConnectedSocket() socket: AuthenticatedSocket,
-    @MessageBody() data: { puzzleSize: PuzzleSize },
+    @MessageBody() data: { puzzleSize: PuzzleSize; identifiedRounds?: boolean },
   ) {
     if (!socket.userId) {
       socket.emit('error', { code: 'NOT_AUTHENTICATED', message: 'Not authenticated' });
       return;
     }
 
-    if (socket.matchId || socket.soloSessionId) {
+    if (socket.matchId || socket.soloSessionId || socket.ghostRaceId || socket.startingSession) {
       socket.emit('error', { code: 'IN_MATCH', message: 'Already in a match or solo session' });
       return;
     }
@@ -1257,7 +1300,14 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     }
 
     try {
+      if (!PUZZLE_SIZES.includes(data.puzzleSize)) throw new Error('Invalid puzzle');
+      socket.startingSession = true;
+      socket.identifiedRounds = !!data.identifiedRounds;
       const session = await this.soloService.createSession(socket.userId, data.puzzleSize);
+      if (!socket.connected) {
+        await this.soloService.abandonSession(session.id);
+        return;
+      }
       socket.soloSessionId = session.id;
 
       this.activeSoloSessions.set(session.id, {
@@ -1272,12 +1322,37 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
         totalRounds: session.totalRounds,
       });
 
-      // Start first round after a short delay
-      setTimeout(() => this.startSoloRound(session.id), 2000);
-
-          } catch (error) {
-      socket.emit('error', { code: 'SOLO_ERROR', message: 'Failed to start solo session' });
+      await this.startSoloRound(session.id);
+    } catch {
+      socket.emit('error', { code: 'SOLO_ERROR', message: 'Could not start the recording. Try again.' });
+    } finally {
+      socket.startingSession = false;
     }
+  }
+
+  private startSoloClock(sessionId: string) {
+    const session = this.activeSoloSessions.get(sessionId);
+    if (!session || session.phase !== 'active' || session.solveStartedAtMono != null) return;
+    if (session.inspectionTimer) clearTimeout(session.inspectionTimer);
+    const now = Date.now();
+    const start = Math.min(now, (session.inspectionStart ?? now) + INSPECTION_DURATION_MS);
+    session.solveStartedAt = start;
+    session.solveStartedAtMono = performance.now() - (now - start);
+    const round = session.currentRound;
+    session.solveTimeout = setTimeout(() => this.handleSoloSolveTimeout(sessionId, round),
+      Math.max(0, this.SOLVE_TIMEOUT_MS - (now - start)));
+    void this.soloService?.startSolving(sessionId, round, start).catch(() => {
+      // The batched completion also supplies its start time.
+    });
+  }
+
+  @SubscribeMessage('solo_clock_start')
+  handleSoloClock(@ConnectedSocket() socket: AuthenticatedSocket,
+    @MessageBody() data: { sessionId: string; round: number }) {
+    if (!socket.soloSessionId || data?.sessionId !== socket.soloSessionId) return;
+    const session = this.activeSoloSessions.get(socket.soloSessionId);
+    if (!session || session.userId !== socket.userId || session.currentRound !== data.round) return;
+    this.startSoloClock(socket.soloSessionId);
   }
 
   @SubscribeMessage('solo_move')
@@ -1288,23 +1363,9 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     if (!socket.soloSessionId || !socket.userId || !this.soloService) return;
 
     const session = this.activeSoloSessions.get(socket.soloSessionId);
-    if (!session) return;
-
+    if (!session || session.phase !== 'active' || socket.identifiedRounds) return;
     const serverTs = Date.now();
-    const isRotation = this.ROTATION_MOVES.includes(data.move);
-
-    // Check if this is the first non-rotation move
-    if (!isRotation && !session.solveStartedAt) {
-      session.solveStartedAt = serverTs;
-      session.solveStartedAtMono = performance.now();
-      // Set 10-minute timeout
-      const sessionId = socket.soloSessionId;
-      session.solveTimeout = setTimeout(
-        () => this.handleSoloSolveTimeout(sessionId),
-        this.SOLVE_TIMEOUT_MS,
-      );
-    }
-
+    if (!this.ROTATION_MOVES.includes(data.move)) this.startSoloClock(socket.soloSessionId);
     await this.soloService.recordMove(
       socket.soloSessionId,
       session.currentRound,
@@ -1315,79 +1376,56 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   @SubscribeMessage('solo_complete')
   async handleSoloComplete(
     @ConnectedSocket() socket: AuthenticatedSocket,
-    @MessageBody() data?: { moves?: Array<{ seq: number; move: string; tMs: number }>; isDnf?: boolean; timeMs?: number },
+    @MessageBody() data?: {
+      sessionId?: string; round?: number; isDnf?: boolean; timeMs?: number;
+      moves?: Array<{ seq: number; move: string; tMs: number }>;
+    },
   ) {
-    if (!socket.soloSessionId || !socket.userId || !this.soloService) return;
-
-    const session = this.activeSoloSessions.get(socket.soloSessionId);
-    if (!session) return;
-
-    // Clear solve timeout
-    if (session.solveTimeout) {
-      clearTimeout(session.solveTimeout);
-      session.solveTimeout = undefined;
-    }
-
-    // Clear the round's inspection timer: the user can complete a solve while
-    // inspection is still pending (early start + fast solve), and the orphaned
-    // timer would fire a bogus inspection_end into the results screen or the
-    // NEXT round — flipping the client into "solving" with a running timer
-    // and, on the results screen, the just-solved cube still displayed.
-    if (session.inspectionTimer) {
-      clearTimeout(session.inspectionTimer);
-      session.inspectionTimer = undefined;
-    }
-
-    // Sort moves by timestamp to ensure correct order
-    // Store tMs (relative timestamp) for replay timing
-    const moves = data?.moves
-      ? [...data.moves].sort((a, b) => a.tMs - b.tMs).map(m => ({
-          seq: m.seq,
-          move: m.move,
-          clientTs: session.solveStartedAt ? session.solveStartedAt + m.tMs : m.tMs,
-          serverTs: Date.now(),
-          tMs: m.tMs, // Keep relative timestamp for ghost replay
-        }))
-      : [];
-
-    // Validate the client-reported time against the server-observed solve
-    // window — these times feed the ghost MMR economy, so gross spoofs are
-    // clamped to what the server actually saw.
-    let clientTimeMs = data?.timeMs;
-    if (clientTimeMs != null && session.solveStartedAtMono != null) {
-      const serverElapsedMs = performance.now() - session.solveStartedAtMono;
-      if (clientTimeMs < serverElapsedMs - 5000) {
-        console.warn(
-          `[ANTICHEAT] solo ${socket.userId} reported ${clientTimeMs}ms but the server observed ~${serverElapsedMs}ms — clamping`,
-        );
-        clientTimeMs = serverElapsedMs;
+    const id = socket.soloSessionId;
+    if (!id || !socket.userId || !this.soloService) return;
+    const session = this.activeSoloSessions.get(id);
+    if (!session || session.userId !== socket.userId || session.phase !== 'active') return;
+    const round = session.currentRound;
+    if ((socket.identifiedRounds || data?.sessionId != null || data?.round != null) &&
+        (data?.sessionId !== id || data?.round !== round)) return;
+    session.phase = 'saving';
+    if (session.solveTimeout) clearTimeout(session.solveTimeout);
+    if (session.inspectionTimer) clearTimeout(session.inspectionTimer);
+    try {
+      const now = Date.now();
+      const moves = Array.isArray(data?.moves) ? data.moves
+        .filter(m => typeof m?.move === 'string' && Number.isSafeInteger(m.seq) && Number.isFinite(m.tMs))
+        .sort((a,b) => a.seq - b.seq)
+        .map(m => ({ ...m, clientTs: (session.inspectionStart ?? now) + m.tMs, serverTs: now })) : [];
+      let timeMs = data?.timeMs;
+      if (timeMs != null && session.solveStartedAtMono != null) {
+        const elapsed = performance.now() - session.solveStartedAtMono;
+        if (timeMs < elapsed - 5000) timeMs = Math.round(elapsed);
       }
+      const result = await this.soloService.recordSolveComplete(id, round, !!data?.isDnf, moves, timeMs);
+      if (!result || this.activeSoloSessions.get(id) !== session) return;
+      session.phase = 'result';
+      session.resultMessage = {
+        sessionId: id, round, timeMs: result.timeMs, completedRounds: round, totalRounds: session.totalRounds,
+      };
+      socket.emit('solo_solve_result', session.resultMessage);
+      if (result.isSessionComplete) {
+        await this.handleSoloSessionComplete(id);
+      } else if (!socket.identifiedRounds) {
+        // Older clients do not have a Next solve control.
+        session.nextRoundTimer = setTimeout(() => this.startSoloRound(id, round), 3000);
+      }
+    } catch {
+      await this.handleSoloAbandon(socket);
+      socket.emit('error', { code: 'SOLO_ERROR', message: 'Recording interrupted. Please start a new set.' });
     }
+  }
 
-    const result = await this.soloService.recordSolveComplete(
-      socket.soloSessionId,
-      session.currentRound,
-      data?.isDnf ?? false,
-      moves,
-      clientTimeMs,
-    );
-
-    if (!result) return;
-
-    socket.emit('solo_solve_result', {
-      round: session.currentRound,
-      timeMs: result.timeMs,
-      completedRounds: session.currentRound,
-      totalRounds: session.totalRounds,
-    });
-
-    if (result.isSessionComplete) {
-      await this.handleSoloSessionComplete(socket.soloSessionId);
-    } else {
-      // Start next round after delay
-      const sessionId = socket.soloSessionId;
-      setTimeout(() => this.startSoloRound(sessionId), 3000);
-    }
+  @SubscribeMessage('solo_next')
+  async handleSoloNext(@ConnectedSocket() socket: AuthenticatedSocket,
+    @MessageBody() data: { sessionId: string; round: number }) {
+    if (!socket.soloSessionId || data?.sessionId !== socket.soloSessionId || !data.round) return;
+    await this.startSoloRound(socket.soloSessionId, data.round);
   }
 
   @SubscribeMessage('solo_abandon')
@@ -1400,96 +1438,63 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       if (session.solveTimeout) clearTimeout(session.solveTimeout);
     }
 
-    await this.soloService.abandonSession(socket.soloSessionId);
-    this.activeSoloSessions.delete(socket.soloSessionId);
+    if (session?.nextRoundTimer) clearTimeout(session.nextRoundTimer);
+    const id = socket.soloSessionId;
+    this.activeSoloSessions.delete(id);
     socket.soloSessionId = undefined;
+    await this.soloService.abandonSession(id);
 
     socket.emit('solo_abandoned', {});
   }
 
-  private async startSoloRound(sessionId: string) {
+  private async startSoloRound(sessionId: string, previousRound = 0) {
     const session = this.activeSoloSessions.get(sessionId);
-    if (!session || !this.soloService) return;
-
-    session.currentRound += 1;
-    session.solveStartedAt = undefined;
-    session.solveStartedAtMono = undefined;
-
-    // Clear any existing timeout
-    if (session.solveTimeout) {
-      clearTimeout(session.solveTimeout);
-      session.solveTimeout = undefined;
-    }
-    // Never leave the previous round's inspection timer armed — overwriting
-    // the reference below would orphan it and it would fire a bogus
-    // inspection_end into this round.
-    if (session.inspectionTimer) {
-      clearTimeout(session.inspectionTimer);
-      session.inspectionTimer = undefined;
-    }
-
-    const solve = await this.soloService.startRound(sessionId, session.currentRound);
-    const inspectionStartsAt = Date.now() + 500;
-
-    // Find the socket for this session
-    const socket = this.findSocketBySoloSession(sessionId);
+    if (!session || !this.soloService || previousRound !== session.currentRound ||
+        (previousRound !== 0 && session.phase !== 'result') || session.phase === 'starting' ||
+        previousRound >= session.totalRounds) return;
+    const socket = this.findSocketBySoloSession(sessionId) as AuthenticatedSocket | undefined;
     if (!socket) return;
+    session.phase = 'starting';
+    if (session.nextRoundTimer) clearTimeout(session.nextRoundTimer);
+    session.solveStartedAt = session.solveStartedAtMono = undefined;
+    const round = previousRound + 1;
+    try {
+      const solve = await this.soloService.startRound(sessionId, round);
+      if (!solve || this.activeSoloSessions.get(sessionId) !== session) return;
+      const inspectionStartsAt = Date.now() + 500;
+      session.currentRound = round;
+      session.phase = 'active';
+      session.inspectionStart = inspectionStartsAt;
+      session.resultMessage = undefined;
+      session.roundMessage = {
+        sessionId, round, totalRounds: session.totalRounds, scramble: solve.scramble, inspectionStartsAt,
+      };
+      socket.emit('solo_round_start', session.roundMessage);
+      session.inspectionTimer = setTimeout(
+        () => this.handleSoloInspectionEnd(sessionId, round), INSPECTION_DURATION_MS + 500,
+      );
+    } catch {
+      await this.handleSoloAbandon(socket);
+      socket.emit('error', { code: 'SOLO_ERROR', message: 'Could not start the next solve.' });
+    }
+  }
 
-    socket.emit('solo_round_start', {
-      round: session.currentRound,
-      totalRounds: session.totalRounds,
-      scramble: solve.scramble,
-      inspectionStartsAt,
+  private handleSoloInspectionEnd(sessionId: string, round?: number) {
+    const session = this.activeSoloSessions.get(sessionId);
+    if (!session || session.phase !== 'active' || session.solveStartedAt != null ||
+        (round != null && session.currentRound !== round)) return;
+    this.startSoloClock(sessionId);
+    this.findSocketBySoloSession(sessionId)?.emit('solo_inspection_end', {
+      sessionId, round: session.currentRound, solveStartsAt: session.solveStartedAt,
     });
-
-    // Set inspection end timer
-    session.inspectionTimer = setTimeout(
-      () => this.handleSoloInspectionEnd(sessionId),
-      INSPECTION_DURATION_MS + 500,
-    );
   }
 
-  private handleSoloInspectionEnd(sessionId: string) {
+  private async handleSoloSolveTimeout(sessionId: string, round: number) {
     const session = this.activeSoloSessions.get(sessionId);
-    if (!session) return;
-
-    const socket = this.findSocketBySoloSession(sessionId);
-    if (!socket) return;
-
-    socket.emit('solo_inspection_end', { solveStartsAt: Date.now() });
-  }
-
-  private async handleSoloSolveTimeout(sessionId: string) {
-    const session = this.activeSoloSessions.get(sessionId);
-    if (!session || !this.soloService) return;
-
-    session.solveTimeout = undefined;
-
-    // Record DNF for timeout (no moves to record)
-    const result = await this.soloService.recordSolveComplete(
-      sessionId,
-      session.currentRound,
-      true, // isDnf
-      [], // No moves for DNF timeout
-    );
-    if (!result) return;
-
-    const socket = this.findSocketBySoloSession(sessionId);
-    if (!socket) return;
-
+    const socket = this.findSocketBySoloSession(sessionId) as AuthenticatedSocket | undefined;
+    if (!socket || !session || session.currentRound !== round || session.phase !== 'active') return;
     socket.emit('solo_dnf', { reason: 'timeout' });
-    socket.emit('solo_solve_result', {
-      round: session.currentRound,
-      timeMs: null,
-      completedRounds: session.currentRound,
-      totalRounds: session.totalRounds,
-    });
-
-    if (result.isSessionComplete) {
-      await this.handleSoloSessionComplete(sessionId);
-    } else {
-      setTimeout(() => this.startSoloRound(sessionId), 3000);
-    }
+    await this.handleSoloComplete(socket, { sessionId, round, isDnf: true });
   }
 
   private async handleSoloSessionComplete(sessionId: string) {
@@ -1533,14 +1538,14 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   @SubscribeMessage('ghost_race_start')
   async handleGhostRaceStart(
     @ConnectedSocket() socket: AuthenticatedSocket,
-    @MessageBody() data: { puzzleSize: PuzzleSize; opponentId?: string },
+    @MessageBody() data: { puzzleSize: PuzzleSize; opponentId?: string; identifiedRounds?: boolean },
   ) {
     if (!socket.userId) {
       socket.emit('error', { code: 'NOT_AUTHENTICATED', message: 'Not authenticated' });
       return;
     }
 
-    if (socket.matchId || socket.soloSessionId || socket.ghostRaceId) {
+    if (socket.matchId || socket.soloSessionId || socket.ghostRaceId || socket.startingSession) {
       socket.emit('error', { code: 'IN_MATCH', message: 'Already in a match or session' });
       return;
     }
@@ -1552,7 +1557,10 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
 
     try {
       // Find a ghost to race against (from specific user if opponentId provided)
-      let ghostData: any = data.opponentId
+      if (!PUZZLE_SIZES.includes(data.puzzleSize)) throw new Error('Invalid puzzle');
+      socket.startingSession = true;
+      socket.identifiedRounds = !!data.identifiedRounds;
+      const ghostData = data.opponentId
         ? await this.soloService.findGhostFromUser(socket.userId, data.opponentId, data.puzzleSize)
         : await this.soloService.findGhostToRace(socket.userId, data.puzzleSize);
 
@@ -1574,37 +1582,43 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
         return;
       }
 
-      this.beginGhostRace(socket, data.puzzleSize, ghostData);
-          } catch (error) {
+      if (socket.connected) this.beginGhostRace(socket, data.puzzleSize, ghostData);
+    } catch (error) {
       console.error('Ghost race start error:', error);
       socket.emit('error', { code: 'GHOST_ERROR', message: 'Failed to start ghost race' });
+    } finally {
+      socket.startingSession = false;
     }
+  }
+
+  private startGhostClock(raceId: string) {
+    const race = this.activeGhostRaces.get(raceId);
+    if (!race || race.settling || race.solveStartedAtMono != null ||
+        race.userTimes.length >= race.currentRound) return;
+    if (race.inspectionTimer) clearTimeout(race.inspectionTimer);
+    const now = Date.now();
+    const start = Math.min(now, (race.roundInspectionStartMs ?? now) + INSPECTION_DURATION_MS);
+    race.solveStartedAt = start;
+    race.solveStartedAtMono = performance.now() - (now - start);
+    const round = race.currentRound;
+    race.solveTimeout = setTimeout(() => this.handleGhostRaceSolveTimeout(raceId, round),
+      Math.max(0, this.SOLVE_TIMEOUT_MS - (now - start)));
   }
 
   @SubscribeMessage('ghost_race_move')
   async handleGhostRaceMove(
     @ConnectedSocket() socket: AuthenticatedSocket,
-    @MessageBody() data: { seq: number; move: string; clientTs: number },
+    @MessageBody() data: { seq: number; move: string; clientTs: number; raceId?: string; round?: number },
   ) {
     if (!socket.ghostRaceId || !socket.userId) return;
 
     const race = this.activeGhostRaces.get(socket.ghostRaceId);
-    if (!race) return;
-
+    if (!race || race.settling || race.userTimes.length >= race.currentRound || !data?.move ||
+        !Number.isSafeInteger(data.seq) || race.currentMoves.some(m => m.seq === data.seq)) return;
+    if ((socket.identifiedRounds || data.raceId != null || data.round != null) &&
+        (data.raceId !== socket.ghostRaceId || data.round !== race.currentRound)) return;
     const serverTs = Date.now();
-    const isRotation = this.ROTATION_MOVES.includes(data.move);
-
-    // Check if this is the first non-rotation move
-    if (!isRotation && !race.solveStartedAt) {
-      race.solveStartedAt = serverTs;
-      race.solveStartedAtMono = performance.now();
-      // Set 10-minute timeout
-      const raceId = socket.ghostRaceId;
-      race.solveTimeout = setTimeout(
-        () => this.handleGhostRaceSolveTimeout(raceId),
-        this.SOLVE_TIMEOUT_MS,
-      );
-    }
+    if (!this.ROTATION_MOVES.includes(data.move)) this.startGhostClock(socket.ghostRaceId);
 
     // Record the racer's move (inspection-relative tMs, the ghost replay
     // format) — their race becomes a ghost for others when it finishes.
@@ -1620,13 +1634,15 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   @SubscribeMessage('ghost_race_complete')
   async handleGhostRaceComplete(
     @ConnectedSocket() socket: AuthenticatedSocket,
-    @MessageBody() data?: { isDnf?: boolean; solvedMoveCount?: number },
+    @MessageBody() data?: { isDnf?: boolean; solvedMoveCount?: number; raceId?: string; round?: number },
   ) {
     if (!socket.ghostRaceId || !socket.userId || !this.soloService) return;
 
     const race = this.activeGhostRaces.get(socket.ghostRaceId);
     if (!race) return;
 
+    if ((socket.identifiedRounds || data?.raceId != null || data?.round != null) &&
+        (data?.raceId !== socket.ghostRaceId || data?.round !== race.currentRound)) return;
     // One result per round. Drop duplicates (and completes arriving between or
     // before rounds) so userTimes can't be pushed twice or misaligned against
     // ghostTimes, and so the final round can't trigger settlement more than once.
@@ -1687,14 +1703,17 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     const ghostTime = race.ghostTimes[race.currentRound - 1];
     const userWonRound = userTime !== null && (ghostTime === null || userTime < ghostTime);
 
-    socket.emit('ghost_race_solve_result', {
+    race.resultMessage = {
+      raceId: socket.ghostRaceId,
+      outcome: userTime === ghostTime ? 'draw' : userWonRound ? 'win' : 'loss',
       round: race.currentRound,
       userTime,
       ghostTime,
       userWonRound,
       completedRounds: race.currentRound,
       totalRounds: race.totalRounds,
-    });
+    };
+    socket.emit('ghost_race_solve_result', race.resultMessage);
 
     if (race.currentRound >= race.totalRounds) {
       await this.finishGhostRace(socket.ghostRaceId);
@@ -1704,105 +1723,26 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
   }
 
   @SubscribeMessage('ghost_race_skip')
-  async handleGhostRaceSkip(@ConnectedSocket() socket: AuthenticatedSocket) {
-    if (!socket.ghostRaceId || !socket.userId) return;
-
-    const race = this.activeGhostRaces.get(socket.ghostRaceId);
-    if (!race) return;
-
-    // Clear any pending timer
-    if (race.nextRoundTimer) {
-      clearTimeout(race.nextRoundTimer);
-      race.nextRoundTimer = undefined;
-    }
-
-    // Skipping is meant to skip watching the ghost replay AFTER the round's
-    // result is recorded. If the current round has no result yet, the player is
-    // skipping a live round — record it as a DNF so rounds can't be cherry-
-    // picked (skip the losing ones, submit only the fast ones for a 1-0 win).
-    if (race.userTimes.length < race.currentRound) {
-      race.userTimes.push(null);
-    }
-
-    // Start next round, or settle if that was the last round.
-    if (race.currentRound < race.totalRounds) {
-      this.startGhostRaceRound(socket.ghostRaceId);
-    } else {
-      await this.finishGhostRace(socket.ghostRaceId);
-    }
+  async handleGhostRaceSkip(@ConnectedSocket() socket: AuthenticatedSocket,
+    @MessageBody() data?: { raceId?: string; round?: number }) {
+    const id = socket.ghostRaceId;
+    if (!id || !socket.userId) return;
+    const race = this.activeGhostRaces.get(id);
+    if (!race || race.settling || !race.currentRound || race.userTimes.length !== race.currentRound) return;
+    if ((socket.identifiedRounds || data?.raceId != null || data?.round != null) &&
+        (data?.raceId !== id || data?.round !== race.currentRound)) return;
+    if (race.currentRound < race.totalRounds) await this.startGhostRaceRound(id, race.currentRound);
   }
 
   @SubscribeMessage('ghost_race_abandon')
   async handleGhostRaceAbandon(@ConnectedSocket() socket: AuthenticatedSocket) {
-    if (!socket.ghostRaceId || !this.soloService) return;
-
-    const race = this.activeGhostRaces.get(socket.ghostRaceId);
-    if (!race || race.settling) {
-      socket.ghostRaceId = undefined;
-      socket.emit('ghost_race_abandoned', {});
-      return;
-    }
-    // Claim settlement and remove from the active map before any await so a
-    // finish/complete racing this abandon can't also settle (double MMR).
-    race.settling = true;
-    this.activeGhostRaces.delete(socket.ghostRaceId);
-
-    // Clear timers
-    if (race.inspectionTimer) clearTimeout(race.inspectionTimer);
-    if (race.solveTimeout) clearTimeout(race.solveTimeout);
-    if (race.nextRoundTimer) clearTimeout(race.nextRoundTimer);
-
-    // DNF all remaining rounds (user loses them all)
-    const completedRounds = race.userTimes.length;
-    for (let i = completedRounds; i < race.totalRounds; i++) {
-      race.userTimes.push(null); // DNF for each remaining round
-    }
-
-    // Calculate result as a loss (ghost wins all DNF'd rounds)
-    const result = await this.soloService.calculateGhostRaceResult(
-      race.oderId,
-      race.puzzleSize,
-      race.userTimes,
-      race.ghostTimes,
-      race.ghostMmrAtRecording,
-      race.ghostUserId,
-      race.isOldGhost,
-    );
-
-    // Save the ghost race to database (prevents replaying this ghost).
-    // Skip synthetic seed ghosts — they have no real session/owner to reference.
-    if (!race.isSeed) await this.soloService.saveGhostRace({
-      racerId: race.oderId,
-      ghostSessionId: race.ghostSessionId,
-      ghostUserId: race.ghostUserId,
-      puzzleSize: race.puzzleSize,
-      racerScore: result.userWins,
-      ghostScore: result.ghostWins,
-      racerWon: result.userWon,
-      racerMmrBefore: result.mmrBefore,
-      racerMmrAfter: result.newMmr,
-      racerLeagueAfter: result.newLeague as any,
-      ghostMmrAtRecording: race.ghostMmrAtRecording,
-      isOldGhost: race.isOldGhost,
-      racerTimes: race.userTimes,
-      ghostTimes: race.ghostTimes,
-    });
-
-    // (Race was already removed from activeGhostRaces up-front, under `settling`.)
-    socket.ghostRaceId = undefined;
-
-    // Send the result to the user so they see the MMR change
-    socket.emit('ghost_race_end', {
-      userWins: result.userWins,
-      ghostWins: result.ghostWins,
-      userWon: result.userWon,
-      mmrDelta: result.mmrDelta,
-      newMmr: result.newMmr,
-      newLeague: result.newLeague,
-      ghostUsername: race.ghostUsername,
-      isOldGhost: race.isOldGhost,
-      abandoned: true,
-    });
+    const id = socket.ghostRaceId;
+    if (!id || !this.soloService) return;
+    const race = this.activeGhostRaces.get(id);
+    if (!race || race.settling) return;
+    // The final answer may already have committed while the device disconnected.
+    if (race.userTimes.length < race.totalRounds) race.abandoned = true;
+    await this.finishGhostRace(id);
   }
 
   // Set up and kick off a ghost race for a socket. Used both by the explicit
@@ -1814,6 +1754,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       ghostSession: {
         id: string;
         mmrAtRecording?: number;
+        totalRounds?: number;
         solves?: Array<{
           roundNumber: number;
           scramble: string;
@@ -1839,7 +1780,16 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     if (!socket.userId) return;
     const { ghostSession, ghostUser, isOldGhost } = ghostData;
 
-    const raceId = `race_${Date.now()}_${socket.userId}`;
+    if (Array.from(this.activeGhostRaces.values()).some(race => race.racerId === socket.userId)) {
+      socket.emit('error', { code: 'IN_MATCH', message: 'Finish your race in the other tab first.' });
+      return;
+    }
+    if (!ghostSession.solves?.length || ghostSession.totalRounds !== ghostSession.solves.length ||
+        !ghostSession.solves.some(s => s.timeMs != null && s.timeMs > 0)) {
+      socket.emit('ghost_race_unavailable', { message: 'That recording is unavailable. Try another opponent.' });
+      return;
+    }
+    const raceId = randomUUID();
     socket.ghostRaceId = raceId;
 
     const ghostSolves = (ghostSession.solves || [])
@@ -1854,12 +1804,12 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       }));
 
     this.activeGhostRaces.set(raceId, {
-      oderId: socket.userId,
+      racerId: socket.userId,
       puzzleSize,
       ghostSessionId: ghostSession.id,
       ghostUserId: ghostUser.id,
       ghostUsername: ghostUser.username,
-      ghostMmrAtRecording: ghostSession.mmrAtRecording || 1000,
+      ghostMmrAtRecording: ghostSession.mmrAtRecording ?? 1000,
       isOldGhost,
       isSeed: ghostData.isSeed,
       scrambleSetId: (ghostSession as { scrambleSetId?: string | null }).scrambleSetId ?? null,
@@ -1879,7 +1829,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       ghostUserId: ghostUser.id,
       ghostSessionId: ghostSession.id,
       ghostUsername: ghostUser.username,
-      ghostMmr: ghostSession.mmrAtRecording || 1000,
+      ghostMmr: ghostSession.mmrAtRecording ?? 1000,
       isOldGhost,
       isSeed: !!ghostData.isSeed,
       ghostCountry: ghostUser.country,
@@ -1890,37 +1840,16 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       ghostCubeLogo: ghostUser.cubeLogo ?? null,
     });
 
-    setTimeout(() => this.startGhostRaceRound(raceId), 2000);
+    const state = this.activeGhostRaces.get(raceId)!;
+    state.nextRoundTimer = setTimeout(() => this.startGhostRaceRound(raceId), 900);
   }
 
-  // Ranked ghost fallback: prefer a real ghost near the player's MMR, else a
-  // synthetic seed so there is always an opponent.
-  private async startGhostFallback(socket: AuthenticatedSocket, entry: QueueEntry, size: PuzzleSize) {
-    if (!this.soloService || !socket.userId) return;
-    try {
-      let ghostData:
-        | {
-            ghostSession: any;
-            ghostUser: { id: string; username: string; country: string | null; gamesPlayed: number; gamesWon: number };
-            isOldGhost: boolean;
-            isSeed?: boolean;
-          }
-        | null = await this.soloService.findGhostToRace(entry.userId, size);
-      if (!ghostData) {
-        ghostData = this.soloService.buildSeedGhost(size, entry.mmr);
-      }
-      this.beginGhostRace(socket, size, ghostData);
-    } catch (e) {
-      console.error('Ghost fallback error:', e);
-      socket.emit('error', { code: 'QUEUE_ERROR', message: 'Failed to start race' });
-    }
-  }
-
-  private async startGhostRaceRound(raceId: string) {
+  private async startGhostRaceRound(raceId: string, previousRound = 0) {
     const race = this.activeGhostRaces.get(raceId);
-    if (!race || !this.soloService) return;
-
-    race.currentRound += 1;
+    if (!race || race.disconnectTimer || !this.soloService || race.settling || previousRound !== race.currentRound ||
+        race.userTimes.length !== previousRound || previousRound >= race.totalRounds) return;
+    if (race.nextRoundTimer) clearTimeout(race.nextRoundTimer);
+    const round = ++race.currentRound;
     race.solveStartedAt = undefined;
     race.solveStartedAtMono = undefined;
 
@@ -1948,8 +1877,9 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     const socket = this.findSocketByGhostRace(raceId);
     if (!socket) return;
 
-    socket.emit('ghost_race_round_start', {
-      round: race.currentRound,
+    race.resultMessage = undefined;
+    race.roundMessage = {
+      raceId, round,
       totalRounds: race.totalRounds,
       scramble: ghostSolve.scramble,
       inspectionStartsAt,
@@ -1957,142 +1887,78 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       ghostTime: ghostSolve.timeMs,
       ghostInspectionStartAt: ghostSolve.inspectionStartAt, // Original inspection start for timing
       ghostSolveStartAt: ghostSolve.solveStartAt, // When ghost started solving
-    });
+    };
+    socket.emit('ghost_race_round_start', race.roundMessage);
 
     // Set inspection end timer
     race.inspectionTimer = setTimeout(
-      () => this.handleGhostRaceInspectionEnd(raceId),
+      () => this.handleGhostRaceInspectionEnd(raceId, round),
       INSPECTION_DURATION_MS + 500,
     );
   }
 
-  private handleGhostRaceInspectionEnd(raceId: string) {
+  private handleGhostRaceInspectionEnd(raceId: string, round?: number) {
     const race = this.activeGhostRaces.get(raceId);
-    if (!race) return;
-
-    const socket = this.findSocketByGhostRace(raceId);
-    if (!socket) return;
-
-    socket.emit('ghost_race_inspection_end', { solveStartsAt: Date.now() });
+    if (!race || race.settling || race.solveStartedAt != null || race.userTimes.length >= race.currentRound ||
+        (round != null && race.currentRound !== round)) return;
+    this.startGhostClock(raceId);
+    this.findSocketByGhostRace(raceId)?.emit('ghost_race_inspection_end', {
+      raceId, round: race.currentRound, solveStartsAt: race.solveStartedAt,
+    });
   }
 
-  private async handleGhostRaceSolveTimeout(raceId: string) {
+  private async handleGhostRaceSolveTimeout(raceId: string, round: number) {
     const race = this.activeGhostRaces.get(raceId);
-    if (!race || !this.soloService) return;
-
-    race.solveTimeout = undefined;
-    race.userTimes.push(null); // DNF
-
-    // Record the DNF round in the racer's ghost snapshot too.
-    const timedOutSolve = race.ghostSolves[race.currentRound - 1];
-    if (timedOutSolve) {
-      race.userSolves.push({
-        roundNumber: race.currentRound,
-        scramble: timedOutSolve.scramble,
-        timeMs: null,
-        moves: race.currentMoves,
-        inspectionStartAt: race.roundInspectionStartMs ? new Date(race.roundInspectionStartMs) : null,
-        solveStartAt: race.solveStartedAt ? new Date(race.solveStartedAt) : null,
-      });
-      race.currentMoves = [];
-    }
-
-    const ghostTime = race.ghostTimes[race.currentRound - 1];
-
-    const socket = this.findSocketByGhostRace(raceId);
-    if (!socket) return;
-
+    const socket = this.findSocketByGhostRace(raceId) as AuthenticatedSocket | undefined;
+    if (!socket || !race || race.currentRound !== round || race.userTimes.length >= round) return;
     socket.emit('ghost_race_dnf', { reason: 'timeout' });
-    socket.emit('ghost_race_solve_result', {
-      round: race.currentRound,
-      userTime: null,
-      ghostTime,
-      userWonRound: false,
-      completedRounds: race.currentRound,
-      totalRounds: race.totalRounds,
-    });
+    await this.handleGhostRaceComplete(socket, { raceId, round, isDnf: true });
+  }
 
-    if (race.currentRound >= race.totalRounds) {
-      await this.finishGhostRace(raceId);
-    } else {
-      race.nextRoundTimer = setTimeout(() => this.startGhostRaceRound(raceId), 3000);
-    }
+  @SubscribeMessage('ghost_retry_result')
+  async retryResult(@ConnectedSocket() socket: AuthenticatedSocket) {
+    if (socket.ghostRaceId) await this.finishGhostRace(socket.ghostRaceId);
   }
 
   private async finishGhostRace(raceId: string) {
     const race = this.activeGhostRaces.get(raceId);
-    if (!race || !this.soloService || race.settling) return;
-    // Claim settlement synchronously and drop the race from the active map
-    // BEFORE any await, so a duplicate complete / disconnect / abandon racing
-    // the DB round-trips below can't re-enter and double-apply MMR.
+    if (!race || !this.soloService || race.settling ||
+        (!race.abandoned && race.userTimes.length !== race.totalRounds)) return;
     race.settling = true;
-    this.activeGhostRaces.delete(raceId);
-
-    // Clear timers
     if (race.inspectionTimer) clearTimeout(race.inspectionTimer);
     if (race.nextRoundTimer) clearTimeout(race.nextRoundTimer);
     if (race.solveTimeout) clearTimeout(race.solveTimeout);
-
-    const result = await this.soloService.calculateGhostRaceResult(
-      race.oderId,
-      race.puzzleSize,
-      race.userTimes,
-      race.ghostTimes,
-      race.ghostMmrAtRecording,
-      race.ghostUserId,
-      race.isOldGhost,
-    );
-
-    // Save to history. Skip synthetic seed ghosts (no real session/owner FK).
-    if (!race.isSeed) await this.soloService.saveGhostRace({
-      racerId: race.oderId,
-      ghostSessionId: race.ghostSessionId,
-      ghostUserId: race.ghostUserId,
-      puzzleSize: race.puzzleSize,
-      racerScore: result.userWins,
-      ghostScore: result.ghostWins,
-      racerWon: result.userWon,
-      racerMmrBefore: result.mmrBefore,
-      racerMmrAfter: result.newMmr,
-      racerLeagueAfter: result.newLeague as any,
-      ghostMmrAtRecording: race.ghostMmrAtRecording,
-      isOldGhost: race.isOldGhost,
-      racerTimes: race.userTimes,
-      ghostTimes: race.ghostTimes,
-    });
-
-    const socket = this.findSocketByGhostRace(raceId);
-    if (socket) {
-      socket.emit('ghost_race_end', {
-        userWins: result.userWins,
-        ghostWins: result.ghostWins,
-        userWon: result.userWon,
-        mmrDelta: result.mmrDelta,
-        newMmr: result.newMmr,
-        newLeague: result.newLeague,
-        ghostUsername: race.ghostUsername,
-        isOldGhost: race.isOldGhost,
+    try {
+      const result = await this.soloService.settleGhostRace({
+        raceId, racerId: race.racerId, puzzleSize: race.puzzleSize, ghostSessionId: race.ghostSessionId,
+        userTimes: race.userTimes, abandoned: !!race.abandoned,
       });
-      (socket as AuthenticatedSocket).ghostRaceId = undefined;
-    }
-
-    // Racing IS creating ghosts: snapshot the racer's solves into the ghost
-    // pool (post-race MMR as the recording rating, opt-out respected inside
-    // recordGhost). Skip all-DNF races — nothing worth racing against.
-    if (this.soloService && race.userSolves.some((s) => s.timeMs != null)) {
-      try {
-        await this.soloService.recordGhost(
-          race.oderId,
-          race.puzzleSize,
-          result.newMmr,
-          race.userSolves,
-          race.scrambleSetId,
-        );
-      } catch (e) {
-        console.error('Ghost snapshot (race) error:', e);
+      this.activeGhostRaces.delete(raceId);
+      const socket = this.findSocketByGhostRace(raceId) as AuthenticatedSocket | undefined;
+      if (socket) {
+        socket.ghostRaceId = undefined;
+        socket.emit('ghost_race_end', { raceId, ...result, ghostUsername: race.ghostUsername, isOldGhost: race.isOldGhost });
       }
+      if (!result.abandoned && race.userSolves.some(s => s.timeMs != null)) {
+        try {
+          await this.soloService.recordGhost(race.racerId, race.puzzleSize, result.newMmr,
+            race.userSolves, race.scrambleSetId ?? race.ghostSessionId);
+        } catch {
+          console.error('Recording could not be published for ranked race', raceId);
+        }
+      }
+    } catch {
+      race.settling = false;
+      race.retries = (race.retries ?? 0) + 1;
+      const socket = this.findSocketByGhostRace(raceId);
+      if (race.retries <= 3) {
+        race.nextRoundTimer = setTimeout(() => this.finishGhostRace(raceId), 2000 * race.retries);
+      } else if (!socket) {
+        this.activeGhostRaces.delete(raceId);
+        console.error('Could not settle disconnected race', raceId);
+      }
+      socket?.emit('error', { code: 'RESULT_PENDING', message: 'Could not save your result. Try saving again.' });
     }
-    // (Race was already removed from activeGhostRaces up-front, under `settling`.)
   }
 
   private findSocketByGhostRace(raceId: string): Socket | undefined {

@@ -18,6 +18,7 @@ import { SoloSession } from './solo-session.entity';
  * - Displaying ghost races in recent matches
  */
 @Entity('ghost_races')
+@Index('UQ_ghost_racer_set', ['racerId', 'creditedSet'], { unique: true })
 export class GhostRace {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -61,6 +62,20 @@ export class GhostRace {
 
   @Column({ name: 'racer_won' })
   racerWon: boolean;
+
+  @Column({ default: false })
+  abandoned: boolean;
+
+  // Existing races have no key and remain queryable, even if a racer had
+  // duplicate historical entries. New credits are unique per scramble set.
+  @Column({ name: 'credited_set', type: 'varchar', length: 64, nullable: true })
+  creditedSet: string | null;
+
+  get outcome(): 'win' | 'draw' | 'loss' {
+    if (this.abandoned) return 'loss';
+    if (this.racerScore === this.ghostScore) return 'draw';
+    return this.racerWon ? 'win' : 'loss';
+  }
 
   // MMR changes for the racer
   @Column({ name: 'racer_mmr_before' })

@@ -6,6 +6,7 @@ import { User } from './user.entity';
 import { UserPuzzleStats } from './user-puzzle-stats.entity';
 import { Match } from '../matches/match.entity';
 import { Solve } from '../matches/solve.entity';
+import { GhostRace } from '../solo/ghost-race.entity';
 import { SoloSession } from '../solo/solo-session.entity';
 import { SoloSolve } from '../solo/solo-solve.entity';
 import { PuzzleSize, MatchStatus, getLeagueFromRating, calculateRatingChange, STARTING_MMR } from '@plus2/shared';
@@ -383,7 +384,13 @@ export class UsersService {
       }
     }
 
-    return history;
+    const races = await this.matchRepository.manager.find(GhostRace, {
+      where: { racerId: userId }, select: { id: true, createdAt: true, racerMmrAfter: true },
+    });
+    for (const race of races) {
+      history.push({ date: race.createdAt.toISOString(), mmr: race.racerMmrAfter, matchId: race.id });
+    }
+    return history.sort((a,b) => a.date.localeCompare(b.date));
   }
 
   /**
@@ -422,6 +429,10 @@ export class UsersService {
         'live.scrambleSetId = session.scrambleSetId AND (live.player1Id = session.userId OR live.player2Id = session.userId)')
       .where('session.userId = :userId', { userId })
       .andWhere('live.id IS NULL')
+      .andWhere(`NOT EXISTS (SELECT 1 FROM ghost_races r
+        JOIN solo_sessions source ON source.id = r.ghost_session_id
+        WHERE r.racer_id = session.user_id AND
+          (r.credited_set = session.scramble_set_id OR source.scramble_set_id = session.scramble_set_id))`)
       .andWhere('session.puzzleSize = :puzzleSize', { puzzleSize })
       .andWhere("solve.status = 'completed'")
       .andWhere('solve.timeMs IS NOT NULL')
@@ -434,7 +445,17 @@ export class UsersService {
       source,
     });
 
+    // Ranked results are authoritative even when the optional snapshot failed
+    // or the player forfeited after completing some rounds.
+    const races = await this.matchRepository.manager.find(GhostRace, {
+      where: { racerId: userId, puzzleSize },
+      select: { createdAt: true, racerTimes: true },
+    });
+    const ranked = races.flatMap(race => (race.racerTimes ?? []).flatMap(time =>
+      time == null ? [] : [{ date: race.createdAt.toISOString(), timeMs: time, source: 'solo' as const }]
+    ));
     return [
+      ...ranked,
       ...matchSolves.map((r) => toPoint(r, 'match' as const)),
       ...soloSolves.map((r) => toPoint(r, 'solo' as const)),
     ]
