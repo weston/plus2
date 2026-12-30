@@ -1,3 +1,4 @@
+import { sessionKeys } from './auth/session-keys';
 import { NestFactory } from '@nestjs/core';
 import { json, urlencoded } from 'express';
 import { ValidationPipe } from '@nestjs/common';
@@ -26,16 +27,8 @@ class CustomIoAdapter extends IoAdapter {
 }
 
 async function bootstrap() {
-  // Fail fast in production if JWT secrets aren't configured, rather than
-  // silently running with the publicly-known development fallbacks (which would
-  // let anyone forge valid tokens).
-  if (process.env.NODE_ENV === 'production') {
-    for (const key of ['JWT_SECRET', 'JWT_REFRESH_SECRET']) {
-      if (!process.env[key]) {
-        throw new Error(`${key} must be set in production`);
-      }
-    }
-  }
+  // Validate both signing keys before opening a database connection.
+  sessionKeys();
 
   const app = await NestFactory.create(AppModule, { bodyParser: false });
   // Logo uploads post base64 images — the default 100kb JSON limit is too

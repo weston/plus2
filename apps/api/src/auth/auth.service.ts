@@ -1,3 +1,4 @@
+import { sessionKeys } from './session-keys';
 import {
   Injectable,
   UnauthorizedException,
@@ -140,7 +141,7 @@ export class AuthService {
   async refreshToken(refreshToken: string) {
     try {
       const payload = this.jwtService.verify(refreshToken, {
-        secret: process.env.JWT_REFRESH_SECRET || 'plus2-refresh-secret',
+        secret: sessionKeys().refresh,
       });
 
       const user = await this.userRepository.findOne({
@@ -363,7 +364,7 @@ export class AuthService {
     const refreshToken = this.jwtService.sign(
       { ...payload, tv: user.tokenVersion ?? 0 },
       {
-        secret: process.env.JWT_REFRESH_SECRET || 'plus2-refresh-secret',
+        secret: sessionKeys().refresh,
         expiresIn: '14d',
       },
     );
