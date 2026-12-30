@@ -1,14 +1,16 @@
 # Google SSO & WCA integration — setup
 
-These features are **scaffolded** in the codebase but inert until you provide
-OAuth credentials via environment variables on the **API** (`apps/api`). The
-"Continue with Google" / "Continue with WCA" buttons appear on the login/register
-screens; until configured, the API routes respond with `503 not configured`.
+Configure providers on the API. The web app reads `GET /api/auth/providers`
+and shows the configured choices. An unconfigured provider's API route responds
+with HTTP 503. For local testing without OAuth, use `npm run dev` with the
+web client and API both on loopback. The development client offers local email
+registration and login.
 
-Both flows: the SPA links to `GET /api/auth/{google,wca}` → provider consent →
-`GET /api/auth/{google,wca}/callback` → the API find-or-creates/links the user
-(`AuthService.oauthLogin`) and redirects back to `${WEB_URL}/login?accessToken=…&refreshToken=…`,
-which `AuthForm` stores and then routes to the dashboard.
+The browser goes from `GET /api/auth/{google,wca}` to the provider and back to
+`GET /api/auth/{google,wca}/callback`. The API validates the signed state and signs
+the player in or links the selected provider. `AuthForm` stores the returned
+session, clears the callback URL and opens Play or the player's pending invite.
+Use separate provider configurations for local development and deployed sites.
 
 ## Shared
 - `WEB_URL` — the web app origin (default `http://localhost:3000`). Used for the
@@ -47,10 +49,9 @@ which `AuthForm` stores and then routes to the dashboard.
   `GET /api/users/wca/:wcaId/records` proxies
   `worldcubeassociation.org/api/v0/persons/:wcaId`.
 
-## Notes / follow-ups
-- `passwordHash` is now nullable (OAuth-only accounts). Password login for such an
-  account returns "This account uses Google sign-in."
-- Account linking is by provider id, then by email. If a user's provider email
-  matches an existing local account, it links rather than duplicating.
-- **Next step (not yet wired):** turn WCA `personalRecords` into badges (extend
-  `computeBadges` in `packages/shared`) and/or show official PBs on the profile.
+## Existing accounts
+
+Provider IDs take priority. When an email matches an existing account, automatic
+linking requires a verified email from the provider. Otherwise the player must
+sign in to the original account and link the provider from Settings. A player
+who has only used OAuth must use an associated provider to sign in.

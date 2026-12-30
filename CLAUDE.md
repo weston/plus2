@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 Plus2 — a real-time competitive Rubik's cube racing platform. Players race head-to-head
-(best-of-5) with live opponent cube visualization, ELO/MMR matchmaking, and leagues.
+(first to three wins, with draws replayed) with live opponent cube visualization, ELO/MMR matchmaking, and leagues.
 When no human is available, the ranked flow falls back to **ghost races** (replays of
 recorded solves). There are also solo/practice and challenge (private code) modes.
 
@@ -29,22 +29,23 @@ shared first. After editing `packages/shared`, run `npm run build -w packages/sh
 ## Commands
 
 ```bash
-npm install
+npm ci
+npm run build -w @plus2/shared
 npm run dev                        # api + web together (concurrently)
 npm run dev:api                    # NestJS watch, :3001
 npm run dev:web                    # Next.js, :3000
 npm run build                      # shared → api → web, in order
 npm run lint                       # eslint api + next lint web
 
-# API-scoped (run with -w apps/api)
-npm run db:seed                    # seed data (ts-node src/database/seed.ts)
-npm run db:reset -w apps/api       # reset DB
-npm run migration:run -w apps/api  # run migrations against built dist/
+npm test                          # build shared + API and run isolated tests
+npm run test:play                 # Chromium flows, including guest bot and live rematches
+npm run db:seed                   # fill missing stats and key profiles
+npm run db:migrate                # build shared + API and migrate
 ```
 
-Run the local suite with `npm test`. Browser tests use the local production build.
+See [the verification guide](README.md#verification) for the PostgreSQL and Chromium test options.
 
-## Database — reads as Postgres, defaults to SQLite
+## Database
 
 The API defaults to SQLite. The example environment file explicitly selects PostgreSQL to match Docker Compose. Both drivers use startup migrations, including a baseline schema for fresh databases. Changes to entities need a migration. Automatic schema synchronization is disabled to preserve expression indexes.
 
@@ -73,17 +74,14 @@ are mode-specific wrappers. Cube rendering uses the vendored csTimer scripts via
 
 ## Conventions & gotchas
 
-- **Puzzle sizes**: `PUZZLE_SIZES` supports 2x2–5x5 and the backend is wired for all of
-  them, but the frontend gates play to `AVAILABLE_SIZES = ['3x3']` (a per-page const
-  in dashboard/solo/challenge/leaderboard). To enable more, change those consts.
-- **Shared logic is the source of truth**: ELO K-factors, league thresholds
-  (`getLeagueFromRating`), ghost rating rules, badges (`computeBadges`), and inspection/
-  best-of constants all live in `packages/shared/src/index.ts`. Change them there, not in
-  a service.
-- **Auth**: JWT (access + refresh). Google & WCA OAuth are scaffolded but **inert until
-  env creds are set** — routes return `503 not configured`. See `SSO_WCA_SETUP.md`.
-  Production bootstrap hard-fails if `JWT_SECRET`/`JWT_REFRESH_SECRET` are unset.
-- **Body limit** raised to 3mb in `main.ts` for base64 logo uploads.
+- The shared package includes 2×2–5×5. The web play loop uses 3×3. The practice
+  bot at `/zen/race` runs locally with no matchmaking or rating changes.
+- Elo K-factors, league thresholds, ghost rating rules, badges and inspection
+  timing live in `packages/shared/src/index.ts`.
+- The API uses JWT access and refresh tokens. Production startup requires both
+  `JWT_SECRET` and `JWT_REFRESH_SECRET`. Configure SSO through the API.
+  See [provider setup](SSO_WCA_SETUP.md).
+- `main.ts` allows 3 MB JSON bodies for base64 logo uploads.
 - `bugfixes.txt`, `features.txt`, `TODO.md` capture in-flight design intent (e.g. the
   ranked/matchmaking redesign folding ghost mode into "Find Race").
 
