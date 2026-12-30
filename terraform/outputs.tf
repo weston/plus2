@@ -9,7 +9,7 @@ output "vpc_id" {
 }
 
 output "alb_dns_name" {
-  description = "ALB DNS name (use this to access the API)"
+  description = "ALB DNS name for the DNS alias"
   value       = aws_lb.main.dns_name
 }
 
@@ -45,21 +45,18 @@ output "ecs_service_name" {
 
 output "api_url" {
   description = "API URL"
-  value       = "http://${aws_lb.main.dns_name}"
+  value       = "https://${aws_acm_certificate.api.domain_name}"
 }
 
-# Deployment commands
+output "api_image_tag" {
+  description = "API tag configured in the task definition"
+  value       = var.api_image_tag
+}
+
 output "deploy_commands" {
-  description = "Commands to deploy a new image"
-  value       = <<-EOT
-    # Login to ECR
-    aws ecr get-login-password --region ${var.aws_region} | docker login --username AWS --password-stdin ${aws_ecr_repository.api.repository_url}
-
-    # Build and push (from apps/api directory)
-    docker build -t ${aws_ecr_repository.api.repository_url}:latest .
-    docker push ${aws_ecr_repository.api.repository_url}:latest
-
-    # Force new deployment
-    aws ecs update-service --cluster ${aws_ecs_cluster.main.name} --service ${aws_ecs_service.api.name} --force-new-deployment --region ${var.aws_region}
-  EOT
+  description = "Run from the root of the Plus2 repository"
+  value = var.api_image_tag == "latest" ? "bash terraform/deploy.sh" : join("\n", [
+    "bash terraform/deploy.sh --publish-only",
+    "# Set api_image_tag to the published commit tag, review the plan and apply.",
+  ])
 }

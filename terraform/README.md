@@ -23,92 +23,77 @@ Terraform configuration for deploying the Plus2 API backend to AWS.
 
 > **Note:** NAT Gateway is the biggest cost. For even cheaper dev environments, you could use a NAT instance or put ECS in public subnets.
 
-## Prerequisites
+## Configuration
 
-1. AWS CLI configured with appropriate credentials
-2. Terraform >= 1.0 installed
-3. Docker installed (for building/pushing images)
+Use Terraform 1.0 or newer, AWS CLI v2, Git and Docker with Buildx. From this
+directory, copy `terraform.tfvars.example` to `terraform.tfvars`. Protect both the
+variables file and the Terraform state. They can contain database and provider
+credentials.
 
-## Setup
+Supply a random access token secret in `jwt_secret` and a **different** random
+refresh token secret in an existing SSM Parameter Store SecureString. Put only
+the full parameter ARN in `jwt_refresh_secret_arn`. This configuration grants
+the ECS execution role read access to that parameter using the default SSM
+encryption key. If you use a customer-managed key, grant the execution role
+decryption access to that specific key separately. See
+[AWS task execution role permissions](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_execution_IAM_role.html)
+and [SSM parameters in ECS](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/secrets-envvar-ssm-paramstore.html).
+After rotating a parameter, replace the tasks to pick up the new value. Changing
+the refresh secret requires users to sign in again when renewing their sessions.
 
-1. **Copy the example variables file:**
-   ```bash
-   cp terraform.tfvars.example terraform.tfvars
-   ```
+Set the Google or WCA credentials for web sign-in. Register the callback URLs
+from `ecs.tf` with the respective providers. See [provider setup](../SSO_WCA_SETUP.md).
 
-2. **Edit `terraform.tfvars` with your values:**
-   ```hcl
-   db_password = "your-secure-password"
-   jwt_secret  = "your-jwt-secret"
-   ```
+## Infrastructure
 
-3. **Initialize Terraform:**
-   ```bash
-   terraform init
-   ```
+Run `terraform init`, `terraform validate` and `terraform plan` here. Review
+changes to the database, network, permissions and service before applying.
+For a new environment, create the repository and network first and publish
+an image before requesting running tasks. One option is to set
+`api_desired_count = 0` initially, apply, publish the image, then update the
+tag and set the service's desired count via ECS. The service ignores Terraform
+changes to desired count after creation. DNS validation of the ACM certificate
+must finish before the HTTPS listener and service can be created. Point the
+API domain at the ALB and use the HTTPS `api_url` output for health checks.
 
-4. **Review the plan:**
-   ```bash
-   terraform plan
-   ```
+## Releasing the API
 
-5. **Apply the infrastructure:**
-   ```bash
-   terraform apply
-   ```
+The script reads the applied Terraform outputs by default. A deployment-only
+CLI profile can work without the state file by supplying `AWS_REGION`,
+`PLUS2_CLUSTER`, `PLUS2_SERVICE` and `PLUS2_REPOSITORY` together. The last
+three are resource names. Use the intended AWS profile in either case.
 
-6. **Deploy the API:**
-   ```bash
-   ./deploy.sh
-   ```
+From the repository root, run
 
-## Outputs
-
-After applying, Terraform will output:
-
-- `api_url` - The URL to access your API
-- `ecr_repository_url` - ECR repository for pushing images
-- `rds_endpoint` - Database connection string
-- `deploy_commands` - Commands to deploy new images
-
-## Deployment
-
-Use the deploy script for easy deployments:
-
-```bash
-./deploy.sh
+```sh
+bash terraform/deploy.sh --check
 ```
 
-Or manually:
+This only reads ECS and ECR. It checks for a stable service with all running
+API containers using the same `latest` digest as the registry. For a normal
+release to such a service, verify the tests and the commit, then run
 
-```bash
-# Login to ECR
-aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin <ecr-url>
-
-# Build from project root
-docker build -t <ecr-url>:latest -f apps/api/Dockerfile .
-
-# Push
-docker push <ecr-url>:latest
-
-# Deploy
-aws ecs update-service --cluster plus2-dev-cluster --service plus2-dev-api --force-new-deployment
+```sh
+bash terraform/deploy.sh --deploy
 ```
 
-## Environment Variables
+The script builds the committed monorepo for Linux x86-64, pushes the short
+Git SHA, checks the live image again, updates `latest` and waits for ECS. A
+rollback or a different running digest fails verification. Check the public
+`/health` endpoint as well. If a rollout fails, compare the service and
+`latest` digests before retrying. A service rollback alone leaves the registry
+tag unchanged.
 
-The ECS task is configured with these environment variables:
+For a pinned task or first image, run `bash terraform/deploy.sh --publish-only`.
+It pushes only the Git tag and leaves the service and `latest` alone. Set
+`api_image_tag` to the resulting SHA, review the Terraform plan, apply and verify
+the running digest. A forced redeployment cannot change a pinned tag.
 
-| Variable | Description |
-|----------|-------------|
-| `NODE_ENV` | production/development |
-| `PORT` | 3001 |
-| `DB_HOST` | RDS endpoint |
-| `DB_PORT` | 5432 |
-| `DB_NAME` | plus2 |
-| `DB_USERNAME` | Database username |
-| `DB_PASSWORD` | Database password |
-| `JWT_SECRET` | JWT signing secret |
+Back up the database and review pending migrations before deploying a
+schema change. Verify the old and new applications can share the schema during
+a rolling deployment, or schedule a maintenance window. Live games and searches
+are in memory. Drain active games before replacing the API. Use one API instance
+until matchmaking and active game state are shared across instances.
 
 ## Cleanup
 
@@ -120,14 +105,8 @@ terraform destroy
 
 > **Warning:** This will delete the database and all data!
 
-## Production Considerations
+## Production considerations
 
-For production, consider:
-
-1. Enable `deletion_protection` on RDS
-2. Use `multi_az = true` for RDS
-3. Add HTTPS with ACM certificate
-4. Enable Container Insights
-5. Set up autoscaling for ECS
-6. Use Secrets Manager for sensitive values
-7. Set up CloudWatch alarms
+Review database deletion protection, backups and recovery procedures. Restrict
+access to Terraform state. Check that the HTTPS certificate, DNS records, log
+retention, OAuth providers and task secrets are in place before serving traffic.

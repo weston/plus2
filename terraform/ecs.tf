@@ -57,6 +57,13 @@ resource "aws_ecs_task_definition" "api" {
         }
       ]
 
+      secrets = [
+        {
+          name      = "JWT_REFRESH_SECRET"
+          valueFrom = var.jwt_refresh_secret_arn
+        }
+      ]
+
       environment = [
         {
           name  = "NODE_ENV"
@@ -201,7 +208,11 @@ resource "aws_ecs_service" "api" {
     ignore_changes = [desired_count]
   }
 
-  depends_on = [aws_lb_listener.https]
+  depends_on = [
+    aws_lb_listener.https,
+    aws_iam_role_policy_attachment.ecs_task_execution,
+    aws_iam_role_policy.ecs_task_execution_secrets
+  ]
 
   tags = {
     Name = "${local.name_prefix}-api-service"

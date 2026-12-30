@@ -30,12 +30,9 @@ resource "aws_iam_role_policy" "ecs_task_execution_secrets" {
     Version = "2012-10-17"
     Statement = [
       {
-        Effect = "Allow"
-        Action = [
-          "ssm:GetParameters",
-          "secretsmanager:GetSecretValue"
-        ]
-        Resource = "*"
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameters"]
+        Resource = var.jwt_refresh_secret_arn
       }
     ]
   })

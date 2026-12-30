@@ -12,6 +12,9 @@ db_password = "CHANGE_ME_TO_A_SECURE_PASSWORD"
 # JWT secret for API authentication
 jwt_secret = "CHANGE_ME_TO_A_SECURE_SECRET"
 
+# Existing SecureString parameter, separate from the access key. Use its ARN.
+jwt_refresh_secret_arn = "arn:aws:ssm:us-east-1:000000000000:parameter/plus2/dev/jwt-refresh"
+
 # API configuration (cost-optimized defaults)
 api_cpu           = 256   # 0.25 vCPU
 api_memory        = 512   # 512 MB

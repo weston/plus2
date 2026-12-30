@@ -35,6 +35,16 @@ variable "jwt_secret" {
   sensitive   = true
 }
 
+variable "jwt_refresh_secret_arn" {
+  description = "ARN of the existing SSM SecureString containing the separate refresh token secret"
+  type        = string
+
+  validation {
+    condition     = can(regex("^arn:aws[a-z-]*:ssm:[a-z0-9-]+:[0-9]{12}:parameter/[a-zA-Z0-9_./-]+$", var.jwt_refresh_secret_arn))
+    error_message = "Use the full ARN of the SSM parameter, never its value."
+  }
+}
+
 # OAuth credentials (optional — empty = that provider stays disabled / returns 503).
 # Set the real values in terraform.tfvars (gitignored) or via TF_VAR_*.
 variable "google_client_id" {

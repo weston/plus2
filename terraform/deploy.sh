@@ -1,67 +1,111 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+# Release a committed API image. --check reads AWS state without publishing.
+set -euo pipefail
+umask 077
+export AWS_PAGER=''
+TF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$TF_DIR/.." && pwd)"
+cd "$ROOT"
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+fail() { echo "$*" >&2; exit 1; }
+mode=${1:---deploy}
+case "$mode" in
+  --check|--publish-only|--deploy) ;;
+  *) fail "Usage: terraform/deploy.sh [--check|--publish-only|--deploy]" ;;
+esac
+[[ $# -le 1 ]] || fail "Supply a single mode."
 
-# Get script directory
-SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-PROJECT_ROOT="$( cd "$SCRIPT_DIR/.." && pwd )"
+# A deployment-only CLI profile can use explicit resource names and never
+# needs the Terraform state file (which may contain secrets).
+if [[ -n "${PLUS2_CLUSTER:-}${PLUS2_SERVICE:-}${PLUS2_REPOSITORY:-}" ]]; then
+  CLUSTER=${PLUS2_CLUSTER:?Set PLUS2_CLUSTER}
+  SERVICE=${PLUS2_SERVICE:?Set PLUS2_SERVICE}
+  REPO=${PLUS2_REPOSITORY:?Set PLUS2_REPOSITORY}
+  REGION=${AWS_REGION:?Set AWS_REGION}
+  URL=$(aws ecr describe-repositories --region "$REGION" --repository-names "$REPO" \
+    --query 'repositories[0].repositoryUri' --output text)
+else
+  output() { terraform -chdir="$TF_DIR" output -raw "$1"; }
+  URL=$(output ecr_repository_url)
+  REPO=${URL#*/}
+  CLUSTER=$(output ecs_cluster_name)
+  SERVICE=$(output ecs_service_name)
+  REGION=$(output aws_region)
+  if [[ "$mode" != --publish-only && "$(output api_image_tag)" != latest ]]; then
+    fail "Task image is pinned. Publish with --publish-only and update api_image_tag through Terraform."
+  fi
+fi
+[[ "$URL" == *".dkr.ecr.$REGION.amazonaws.com/$REPO" ]] || fail "Unexpected ECR repository."
+echo "Target $CLUSTER / $SERVICE in $REGION, repository $REPO"
 
-# Check if terraform outputs exist
-if ! terraform -chdir="$SCRIPT_DIR" output ecr_repository_url &> /dev/null; then
-    echo -e "${RED}Error: Terraform not initialized or infrastructure not deployed.${NC}"
-    echo "Run 'terraform init && terraform apply' first."
-    exit 1
+digest() {
+  aws ecr describe-images --region "$REGION" --repository-name "$REPO" --image-ids "imageTag=$1" \
+    --query 'imageDetails[0].imageDigest' --output text
+}
+
+# Verify the running task, not just Terraform's last applied setting. A forced
+# redeployment of an older pinned task would otherwise restart the old image.
+check_live() {
+  local state active running desired count rollout task_ids images expected seen=0 image hash status
+  local -a tasks
+  state=$(aws ecs describe-services --region "$REGION" --cluster "$CLUSTER" --services "$SERVICE" \
+    --query 'services[0].[status,runningCount,desiredCount,length(deployments),deployments[0].rolloutState]' --output text)
+  read -r active running desired count rollout <<< "$state"
+  [[ "$active" == ACTIVE && "$rollout" == COMPLETED && "$count" == 1 && "$running" == "$desired" && "$running" -gt 0 ]] ||
+    fail "Expected a stable service with running tasks. Check deployments before proceeding."
+  task_ids=$(aws ecs list-tasks --region "$REGION" --cluster "$CLUSTER" --service-name "$SERVICE" \
+    --query 'taskArns' --output text)
+  read -r -a tasks <<< "$task_ids"
+  [[ "${#tasks[@]}" == "$desired" ]] || fail "Task count changed. Check the deployment."
+  images=$(aws ecs describe-tasks --region "$REGION" --cluster "$CLUSTER" --tasks "${tasks[@]}" \
+    --query 'tasks[].containers[?name==`api`].[image,imageDigest,lastStatus] | []' --output text)
+  expected=$(digest latest)
+  [[ "$expected" == sha256:* ]] || fail "Missing the latest image."
+  while read -r image hash status; do
+    [[ "$image" == "$URL:latest" ]] || fail "Unexpected or pinned API image. Review the task definition."
+    [[ "$status" == RUNNING && "$hash" == "$expected" ]] || fail "Running API differs from ECR latest."
+    seen=$((seen + 1))
+  done <<< "$images"
+  [[ "$seen" == "$desired" ]] || fail "Expected one API container per task."
+  printf '%s\n' "$expected"
+}
+
+if [[ "$mode" != --publish-only ]]; then
+  previous=$(check_live)
+  echo "Stable API image $previous"
+  if [[ "$mode" == --check ]]; then exit 0; fi
 fi
 
-# Get values from terraform output
-ECR_URL=$(terraform -chdir="$SCRIPT_DIR" output -raw ecr_repository_url)
-CLUSTER_NAME=$(terraform -chdir="$SCRIPT_DIR" output -raw ecs_cluster_name)
-SERVICE_NAME=$(terraform -chdir="$SCRIPT_DIR" output -raw ecs_service_name)
-REGION=$(terraform -chdir="$SCRIPT_DIR" output -raw aws_region 2>/dev/null || echo "us-east-1")
+revision=$(git rev-parse HEAD)
+tag=$(git rev-parse --short HEAD)
+[[ -z "$(git status --porcelain)" ]] || fail "Commit or set aside local changes first."
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch/source" "$scratch/registry"
+git archive "$revision" | tar -x -C "$scratch/source"
+docker buildx build --platform linux/amd64 --provenance=false --load \
+  --label "org.opencontainers.image.revision=$revision" -t "$URL:$tag" \
+  -f "$scratch/source/apps/api/Dockerfile" "$scratch/source"
 
-echo -e "${YELLOW}Deploying to:${NC}"
-echo "  ECR: $ECR_URL"
-echo "  Cluster: $CLUSTER_NAME"
-echo "  Service: $SERVICE_NAME"
-echo ""
+# Keep the short-lived registry login out of the user's Docker configuration.
+endpoint=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}
+registry_docker() { DOCKER_CONFIG="$scratch/registry" DOCKER_HOST="$endpoint" docker "$@"; }
+aws ecr get-login-password --region "$REGION" |
+  registry_docker login --username AWS --password-stdin "${URL%%/*}"
+registry_docker push "$URL:$tag"
+published=$(digest "$tag")
+[[ "$published" == sha256:* ]] || fail "No ECR digest for $tag."
+echo "Published $tag $published"
+if [[ "$mode" == --publish-only ]]; then exit 0; fi
 
-# Login to ECR
-echo -e "${YELLOW}Logging in to ECR...${NC}"
-aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$ECR_URL"
-
-# Build the image from project root
-echo -e "${YELLOW}Building Docker image...${NC}"
-docker build -t "$ECR_URL:latest" -f "$PROJECT_ROOT/apps/api/Dockerfile" "$PROJECT_ROOT"
-
-# Also tag with the git SHA so every deploy is pinnable/rollbackable
-# (rollback: docker pull $ECR_URL:<sha>, tag it :latest, push, redeploy).
-GIT_SHA=$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
-if [ "$GIT_SHA" != "unknown" ]; then
-    docker tag "$ECR_URL:latest" "$ECR_URL:$GIT_SHA"
-fi
-
-# Push to ECR
-echo -e "${YELLOW}Pushing to ECR...${NC}"
-docker push "$ECR_URL:latest"
-if [ "$GIT_SHA" != "unknown" ]; then
-    docker push "$ECR_URL:$GIT_SHA"
-fi
-
-# Force new deployment
-echo -e "${YELLOW}Deploying to ECS...${NC}"
-aws ecs update-service \
-    --cluster "$CLUSTER_NAME" \
-    --service "$SERVICE_NAME" \
-    --force-new-deployment \
-    --region "$REGION" \
-    --no-cli-pager
-
-echo -e "${GREEN}Deployment initiated!${NC}"
-echo ""
-echo "Monitor deployment with:"
-echo "  aws ecs describe-services --cluster $CLUSTER_NAME --services $SERVICE_NAME --region $REGION"
+current=$(check_live)
+[[ "$current" == "$previous" ]] || fail "The service changed during the build."
+docker tag "$URL:$tag" "$URL:latest"
+registry_docker push "$URL:latest"
+[[ "$(digest latest)" == "$published" ]] || fail "The latest tag differs from the built image."
+aws ecs update-service --region "$REGION" --cluster "$CLUSTER" --service "$SERVICE" \
+  --force-new-deployment --query 'service.serviceName' --output text
+aws ecs wait services-stable --region "$REGION" --cluster "$CLUSTER" --services "$SERVICE"
+current=$(check_live)
+[[ "$current" == "$published" ]] || fail "ECS did not deploy the published image."
+echo "Verified $tag on $SERVICE ($published)"
