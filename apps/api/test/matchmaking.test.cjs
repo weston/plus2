@@ -165,3 +165,23 @@ dataTest('Q05 | another tab cannot queue during recording setup', async ({a,tab,
   assert.equal(queue.getQueueSize(size),0);
   assert.equal(y.messages.at(-1).data.code,'QUEUE_ERROR');
 });
+
+dataTest('A09 | overlapping posts share one cooldown per account and chat', async ({a, b, tab, gateway, repo}) => {
+  const x = tab(a), spare = tab(a), y = tab(b);
+  await joinPair(gateway, x, y);
+  await repo.User.update(a, {wcaId: '2001TEST01'});
+  const posts = [];
+  gateway.chatService.saveMessage = async (...args) => {
+    posts.push(args);
+    return {id: 'post1'};
+  };
+  const message = {text: 'Good luck!'};
+  const results = await Promise.all([x, spare].map(t => gateway.handleChatSend(t, message)));
+  assert.equal(posts.length, 1);
+  assert.equal(results.filter(r => r.ok).length, 1);
+  assert.equal(gateway.handleMatchChatSend(x, message).ok, true);
+  assert.equal(gateway.handleMatchChatSend(x, message).ok, false);
+  assert.equal(y.messages.filter(m => m.kind === 'match_chat').length, 1);
+  assert.equal((await gateway.handleChatSend(y, message)).ok, false);
+  assert.equal(posts.length, 1);
+});

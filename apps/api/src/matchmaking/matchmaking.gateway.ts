@@ -119,7 +119,6 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     return result;
   }
 
-  // Chat rate limiting: userId -> last accepted message timestamp
   private pairing = new Set<string>();
   private rematches = new Map<string, {
     player: AuthenticatedSocket;
@@ -133,8 +132,15 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       Array.from(this.activeSoloSessions.values()).some(s => s.userId === id);
   }
 
-  private chatLastSentAt = new Map<string, number>();
-  private readonly CHAT_MIN_INTERVAL_MS = 1500;
+  // Shared across tabs, independent for community and match chat.
+  private chatCooldowns = new Set<string>();
+
+  private reserveChatPost(key: string) {
+    if (this.chatCooldowns.has(key)) return false;
+    this.chatCooldowns.add(key);
+    setTimeout(() => this.chatCooldowns.delete(key), 1500).unref();
+    return true;
+  }
 
   // Active solo recording sessions (sessionId -> session state)
   private activeSoloSessions: Map<
@@ -670,29 +676,21 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     @ConnectedSocket() socket: AuthenticatedSocket,
     @MessageBody() data: { text: string },
   ) {
-    if (!socket.userId) return;
-
-    const text = (data?.text || '').trim().slice(0, CHAT_MAX_LENGTH);
-    if (!text) return;
-
-    const last = this.chatLastSentAt.get(socket.userId) || 0;
-    if (Date.now() - last < this.CHAT_MIN_INTERVAL_MS) {
-      socket.emit('error', { code: 'CHAT_RATE_LIMIT', message: 'You are sending messages too quickly' });
-      return;
-    }
-
+    const text = typeof data?.text === 'string' ? data.text.trim().slice(0, CHAT_MAX_LENGTH) : '';
+    if (!socket.userId || !text) return { ok: false, message: 'Message not sent.' };
     const user = await this.usersService.findById(socket.userId).catch(() => null);
-    if (!user) return;
-    if (!user.wcaId) {
-      socket.emit('error', {
-        code: 'CHAT_NOT_VERIFIED',
-        message: 'Link your WCA account to chat',
-      });
-      return;
-    }
+    if (!user) return { ok: false, message: 'Could not verify your account. Try again.' };
+    if (!user.wcaId) return { ok: false, message: 'Link your WCA account to chat.' };
 
-    this.chatLastSentAt.set(socket.userId, Date.now());
-    const saved = await this.chatService.saveMessage(user.id, user.username, user.country || null, text);
+    // Claim the slot after the asynchronous lookup. Two concurrent lookups
+    // must never authorize two writes against the same previous timestamp.
+    if (!this.reserveChatPost('community:' + user.id)) {
+      return { ok: false, message: 'Give it a moment before sending another message.' };
+    }
+    const saved = await this.chatService
+      .saveMessage(user.id, user.username, user.country || null, text)
+      .catch(() => null);
+    if (!saved) return { ok: false, message: 'Message not saved. Try again.' };
 
     this.server.to('global-chat').emit('chat_message', {
       id: saved.id,
@@ -702,6 +700,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
       text,
       ts: Date.now(),
     });
+    return { ok: true };
   }
 
   /**
@@ -714,16 +713,16 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     @ConnectedSocket() socket: AuthenticatedSocket,
     @MessageBody() data: { text: string },
   ) {
-    if (!socket.userId || !socket.matchId) return;
-    const match = this.activeMatches.get(socket.matchId);
-    if (!match) return;
-
-    const text = (data?.text || '').trim().slice(0, CHAT_MAX_LENGTH);
-    if (!text) return;
-
-    const last = this.chatLastSentAt.get(socket.userId) || 0;
-    if (Date.now() - last < this.CHAT_MIN_INTERVAL_MS) return;
-    this.chatLastSentAt.set(socket.userId, Date.now());
+    const match = socket.matchId && this.activeMatches.get(socket.matchId);
+    if (!socket.userId || !socket.matchId || !match || match.completed ||
+        (socket.userId !== match.player1Id && socket.userId !== match.player2Id)) {
+      return { ok: false, message: 'This match has ended.' };
+    }
+    const text = typeof data?.text === 'string' ? data.text.trim().slice(0, CHAT_MAX_LENGTH) : '';
+    if (!text) return { ok: false, message: 'Message not sent.' };
+    if (!this.reserveChatPost('match:' + socket.userId)) {
+      return { ok: false, message: 'Give it a moment before sending another message.' };
+    }
 
     const message = {
       userId: socket.userId,
@@ -735,6 +734,7 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection, O
     const opponentId = isPlayer1 ? match.player2Id : match.player1Id;
     socket.emit('match_chat', message);
     this.findMatchSocket(opponentId, socket.matchId)?.emit('match_chat', message);
+    return { ok: true };
   }
 
   /**

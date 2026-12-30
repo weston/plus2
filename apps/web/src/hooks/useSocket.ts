@@ -595,13 +595,15 @@ export function useSocket() {
     useChatStore.getState().leave();
   }, []);
 
-  const sendChat = useCallback((text: string) => {
-    ensureSocket()?.emit('chat_send', { text });
-  }, []);
-
-  // In-match chat
-  const sendMatchChat = useCallback((text: string) => {
-    ensureSocket()?.emit('match_chat_send', { text });
+  const sendChat = useCallback(async (text: string, match: boolean): Promise<string | null> => {
+    const socket = ensureSocket();
+    if (!socket?.connected) return 'Reconnect to send a message.';
+    try {
+      const response = await socket.timeout(5000).emitWithAck(match ? 'match_chat_send' : 'chat_send', { text });
+      return response?.ok ? null : response?.message || 'Message not sent.';
+    } catch {
+      return 'Delivery unconfirmed. Check the chat before retrying.';
+    }
   }, []);
 
   return {
@@ -627,6 +629,5 @@ export function useSocket() {
     joinChat,
     leaveChat,
     sendChat,
-    sendMatchChat,
   };
 }

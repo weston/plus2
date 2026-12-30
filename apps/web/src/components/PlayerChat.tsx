@@ -9,12 +9,14 @@ import { useAuthStore } from '@/stores/auth';
 import { CountryFlag } from './CountryFlag';
 
 export function PlayerChat({ match = false }: { match?: boolean }) {
-  const { joinChat, leaveChat, sendChat, sendMatchChat } = useSocket();
+  const { joinChat, leaveChat, sendChat } = useSocket();
   const joined = useChatStore(s => match || s.joined);
   const canSend = useChatStore(s => match || s.canSend);
   const messages = useChatStore(s => match ? s.matchMessages : s.messages);
   const userId = useAuthStore(s => s.user?.id);
   const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -27,12 +29,16 @@ export function PlayerChat({ match = false }: { match?: boolean }) {
     if (list.current) list.current.scrollTop = list.current.scrollHeight;
   }, [messages]);
 
-  const submit = (event: React.FormEvent) => {
+  const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || !canSend || !joined) return;
-    (match ? sendMatchChat : sendChat)(text);
-    setDraft('');
+    if (!text || !canSend || !joined || sending) return;
+    setSending(true);
+    setError(null);
+    const failure = await sendChat(text, match);
+    setSending(false);
+    if (failure) setError(failure);
+    else setDraft(current => current === draft ? '' : current);
   };
 
   return <section className={match ? 'card player-chat race-chat' : 'card player-chat'}>
@@ -52,9 +58,10 @@ export function PlayerChat({ match = false }: { match?: boolean }) {
     {canSend ? <form onSubmit={submit} className="row">
       <input aria-label="Message" value={draft} onChange={e => setDraft(e.target.value)} maxLength={280}
         placeholder={match ? 'Message your opponent…' : 'Message the community…'} className="input" />
-      <button type="submit" disabled={!draft.trim() || !joined} className="btn btn-secondary" aria-label="Send">
+      <button type="submit" disabled={sending || !draft.trim() || !joined} className="btn btn-secondary" aria-label="Send">
         <Send size={17} />
       </button>
     </form> : joined && <p className="muted"><Link href="/settings" className="text-link">Link your WCA account</Link> to send messages.</p>}
+    {error && <p role="alert" className="accent">{error}</p>}
   </section>;
 }
