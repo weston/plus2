@@ -374,6 +374,7 @@ export const leaderboardApi = {
         rank: number;
         userId: string;
         username: string;
+        country?: string | null;
         mmr: number;
         league: string;
         gamesPlayed: number;
@@ -400,6 +401,7 @@ export const leaderboardApi = {
         rank: number;
         userId: string;
         username: string;
+        country?: string | null;
         mmr: number;
         league: string;
         gamesPlayed: number;

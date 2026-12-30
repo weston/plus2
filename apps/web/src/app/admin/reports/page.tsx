@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
+import { SiteNav } from '@/components/SiteNav';
+import { useResource, SectionError } from '@/hooks/useResource';
 import { useAuthStore } from '@/stores/auth';
 import { usersApi, reportsApi, type AdminReport } from '@/lib/api';
 
@@ -15,9 +17,12 @@ const STATUS_LABEL: Record<AdminReport['status'], { label: string; cls: string }
 
 export default function AdminReportsPage() {
   const router = useRouter();
-  const { user, accessToken, _hasHydrated } = useAuthStore();
-  const [authorized, setAuthorized] = useState<boolean | null>(null);
-  const [reports, setReports] = useState<AdminReport[]>([]);
+  const { user, accessToken, _hasHydrated, sessionId } = useAuthStore();
+  const session = _hasHydrated && user && accessToken ? user.id + '/' + sessionId : null;
+  const identity = useResource(session, () => usersApi.getMe(accessToken!));
+  const list = useResource(identity.data?.isAdmin ? session : null, () => reportsApi.adminList(accessToken!));
+  const reports = list.data?.reports || [];
+  const [failure, setFailure] = useState(false);
   const [tab, setTab] = useState<'pending' | 'all'>('pending');
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -25,36 +30,19 @@ export default function AdminReportsPage() {
     if (_hasHydrated && (!user || !accessToken)) router.push('/login');
   }, [user, accessToken, router, _hasHydrated]);
 
-  // Admin gate + load
   useEffect(() => {
-    if (!accessToken) return;
-    usersApi.getMe(accessToken).then((me) => {
-      if (!me.isAdmin) {
-        setAuthorized(false);
-        router.push('/dashboard');
-        return;
-      }
-      setAuthorized(true);
-    }).catch(() => setAuthorized(false));
-  }, [accessToken, router]);
-
-  const reload = async () => {
-    if (!accessToken) return;
-    const res = await reportsApi.adminList(accessToken).catch(() => ({ reports: [] }));
-    setReports(res.reports);
-  };
-
-  useEffect(() => {
-    if (authorized) reload();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authorized]);
+    if (identity.data && !identity.data.isAdmin) router.replace('/dashboard');
+  }, [identity.data, router]);
 
   const review = async (id: string, status: string) => {
-    if (!accessToken) return;
+    if (!accessToken || busy) return;
     setBusy(id);
+    setFailure(false);
     try {
       await reportsApi.review(accessToken, id, status);
-      setReports((prev) => prev.map((r) => (r.id === id ? { ...r, status: status as AdminReport['status'] } : r)));
+      list.retry();
+    } catch {
+      setFailure(true);
     } finally {
       setBusy(null);
     }
@@ -73,28 +61,27 @@ export default function AdminReportsPage() {
     return [...map.entries()].sort((a, b) => b[1].items.length - a[1].items.length);
   }, [visible]);
 
-  if (!user || authorized === null) {
-    return <div className="min-h-screen flex items-center justify-center text-gray-400">Checking access…</div>;
-  }
-  if (!authorized) return null;
+  if (identity.failed || list.failed) return <>
+    <SiteNav /><main className="wrap page">
+      <SectionError label={identity.failed ? 'your permissions' : 'reports'} retry={identity.failed ? identity.retry : list.retry} />
+    </main>
+  </>;
+  if (!list.data) return <>
+    <SiteNav /><main className="wrap page"><p role="status" className="muted">{list.loading ? 'Loading reports…' : 'Checking access…'}</p></main>
+  </>;
 
   return (
-    <div className="min-h-screen p-8">
-      <div className="max-w-4xl mx-auto">
-        <header className="flex justify-between items-center mb-8">
-          <Link href="/dashboard" className="text-gray-400 hover:text-white">&larr; Dashboard</Link>
-          <h1 className="text-2xl font-bold">Cheating Reports</h1>
-          <div className="w-28" />
-        </header>
-
-        <div className="flex gap-2 mb-6">
+    <>
+      <SiteNav />
+      <main className="wrap page reports">
+        <div className="page-heading"><h1>Cheating reports</h1></div>
+        {failure && <div className="alert-line" role="alert">Couldn’t update the report. Try again.</div>}
+        <div className="segmented mb-6">
           {(['pending', 'all'] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
-              className={`px-4 py-1.5 rounded-full text-sm capitalize border ${
-                tab === t ? 'bg-blue-600 border-blue-500 text-white' : 'border-gray-700 text-gray-400 hover:text-white'
-              }`}
+              aria-pressed={tab === t} className="capitalize"
             >
               {t}
               {t === 'pending' && (
@@ -106,7 +93,7 @@ export default function AdminReportsPage() {
 
         {grouped.length === 0 && (
           <div className="card text-center text-gray-400">
-            {tab === 'pending' ? 'No pending reports — all clear.' : 'No reports yet.'}
+            {tab === 'pending' ? 'No pending reports.' : 'No reports yet.'}
           </div>
         )}
 
@@ -151,23 +138,23 @@ export default function AdminReportsPage() {
                     </div>
                     {r.reason && <p className="text-sm text-gray-300 mb-2">&ldquo;{r.reason}&rdquo;</p>}
                     {r.status === 'pending' && (
-                      <div className="flex gap-2">
+                      <div className="flex flex-wrap gap-2">
                         <button
-                          disabled={busy === r.id}
+                          disabled={busy !== null}
                           onClick={() => review(r.id, 'confirmed_cheating')}
                           className="btn bg-red-600 hover:bg-red-700 text-white px-3 py-1 text-xs disabled:opacity-50"
                         >
                           Confirm cheating
                         </button>
                         <button
-                          disabled={busy === r.id}
+                          disabled={busy !== null}
                           onClick={() => review(r.id, 'clean')}
                           className="btn bg-green-700 hover:bg-green-600 text-white px-3 py-1 text-xs disabled:opacity-50"
                         >
                           Clean
                         </button>
                         <button
-                          disabled={busy === r.id}
+                          disabled={busy !== null}
                           onClick={() => review(r.id, 'dismissed')}
                           className="btn btn-secondary px-3 py-1 text-xs disabled:opacity-50"
                         >
@@ -181,7 +168,7 @@ export default function AdminReportsPage() {
             </div>
           ))}
         </div>
-      </div>
-    </div>
+      </main>
+    </>
   );
 }

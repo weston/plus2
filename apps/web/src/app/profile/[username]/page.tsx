@@ -1,13 +1,16 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
-import { usersApi, UserProfile } from '@/lib/api';
+import { usersApi } from '@/lib/api';
+import { SiteNav } from '@/components/SiteNav';
+import { SectionError, useResource } from '@/hooks/useResource';
+import { ArrowRight, Film, Ghost, Settings2, Swords } from 'lucide-react';
 import { LeagueBadge } from '@/components/LeagueBadge';
 import { CountryFlag } from '@/components/CountryFlag';
 import { useAuthStore } from '@/stores/auth';
-import { computeBadges, computeChampionshipBadges, computeRecordBadge, type WcaAchievements } from '@plus2/shared';
+import { computeBadges, computeChampionshipBadges, computeRecordBadge } from '@plus2/shared';
 import type { LeagueTier } from '@plus2/shared';
 
 const BADGE_RING: Record<string, string> = {
@@ -84,7 +87,7 @@ function MmrChart({ history }: { history: MmrHistoryPoint[] }) {
   if (history.length < 2) {
     return (
       <div className="h-40 flex items-center justify-center text-gray-500">
-        Not enough data for graph
+        Finish two ranked races to see rating changes.
       </div>
     );
   }
@@ -110,14 +113,14 @@ function MmrChart({ history }: { history: MmrHistoryPoint[] }) {
         <polyline
           points={points}
           fill="none"
-          stroke="#3b82f6"
-          strokeWidth="0.5"
+          stroke="var(--accent)"
+          strokeWidth="2"
           vectorEffect="non-scaling-stroke"
         />
       </svg>
       <div className="flex justify-between text-xs text-gray-500 mt-1">
-        <span>{minMmr.toFixed(0)}</span>
-        <span>{maxMmr.toFixed(0)}</span>
+        <span>{formatDate(history[0].date)} · {mmrValues[0]}</span>
+        <span>{formatDate(history[history.length - 1].date)} · {mmrValues[mmrValues.length - 1]}</span>
       </div>
     </div>
   );
@@ -148,7 +151,7 @@ function SolveTimesChart({ history }: { history: SolvePoint[] }) {
   if (history.length < 5) {
     return (
       <div className="h-40 flex items-center justify-center text-gray-500">
-        Not enough solves yet
+        Complete five solves to see your times.
       </div>
     );
   }
@@ -209,7 +212,7 @@ function SolveTimesChart({ history }: { history: SolvePoint[] }) {
     setHoverIdx(best);
   };
 
-  const hover = hoverIdx !== null
+  const hover = hoverIdx !== null && hoverIdx < times.length
     ? {
         i: hoverIdx,
         x: xFor(hoverIdx),
@@ -244,8 +247,8 @@ function SolveTimesChart({ history }: { history: SolvePoint[] }) {
       <svg
         viewBox={`0 0 ${W} ${H}`}
         className="w-full h-auto"
-        onMouseMove={handleMove}
-        onMouseLeave={() => setHoverIdx(null)}
+        onPointerMove={handleMove}
+        onPointerLeave={() => setHoverIdx(null)}
       >
         {/* hairline gridlines + y tick labels (seconds) */}
         {yTicks.map((v) => (
@@ -384,181 +387,83 @@ function SolveTimesChart({ history }: { history: SolvePoint[] }) {
 }
 
 export default function ProfilePage() {
-  const params = useParams();
-  const username = params.username as string;
-  const { user, accessToken } = useAuthStore();
+  const { username } = useParams<{ username: string }>();
+  const { user, accessToken, sessionId } = useAuthStore();
+  const main = useResource(username, () => usersApi.getProfileByUsername(username));
+  const profile = main.data;
+  const id = profile?.id ?? null;
+  const rating = useResource(id, () => usersApi.getMmrHistory(id!));
+  const solves = useResource(id, () => usersApi.getSolveHistory(id!));
+  const live = useResource(id, () => usersApi.getUserMatches(id!));
+  const ghosts = useResource(id, () => usersApi.getUserGhostRaces(id!));
+  const recordings = useResource(id, () => usersApi.getGhostRecordingCount(id!));
+  const achievements = useResource(profile?.wcaId || null, () => usersApi.getChampionshipAchievements(profile!.wcaId!));
+  const other = !!user && !!id && id !== user.id;
+  const available = useResource(other && accessToken ? [user.id, sessionId, id].join('/') : null,
+    () => usersApi.getAvailableGhostsCount(accessToken!, id!));
 
-  const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [mmrHistory, setMmrHistory] = useState<MmrHistoryPoint[]>([]);
-  const [solveHistory, setSolveHistory] = useState<SolvePoint[]>([]);
-  const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
-  const [ghostRecordingCount, setGhostRecordingCount] = useState(0);
-  const [availableGhostsCount, setAvailableGhostsCount] = useState(0);
-  const [championships, setChampionships] = useState<WcaAchievements | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  if (!profile) return <>
+    <SiteNav />
+    <main className="wrap page">
+      {main.failed ? <SectionError label="this player’s profile" retry={main.retry} /> :
+        <p role="status" className="muted">Loading profile…</p>}
+    </main>
+  </>;
 
-  useEffect(() => {
-    // Guard against out-of-order responses overwriting newer state.
-    let cancelled = false;
-
-    async function loadProfile() {
-      try {
-        setLoading(true);
-        setError(null);
-
-        const profileData = await usersApi.getProfileByUsername(username);
-        if (cancelled) return;
-        setProfile(profileData);
-
-        // Pull major-championship podium/win achievements (public WCA API) for badges.
-        if (profileData.wcaId) {
-          usersApi
-            .getChampionshipAchievements(profileData.wcaId)
-            .then((c) => {
-              if (!cancelled) setChampionships(c);
-            })
-            .catch(() => {});
-        } else {
-          setChampionships(null);
-        }
-
-        // Load MMR history, solve history, matches, ghost races, and ghost recording count
-        const [historyData, solveHistoryData, matchesData, ghostRacesData, ghostData] = await Promise.all([
-          usersApi.getMmrHistory(profileData.id),
-          usersApi.getSolveHistory(profileData.id).catch(() => []),
-          usersApi.getUserMatches(profileData.id),
-          usersApi.getUserGhostRaces(profileData.id),
-          usersApi.getGhostRecordingCount(profileData.id),
-        ]);
-        if (cancelled) return;
-
-        setMmrHistory(historyData);
-        setSolveHistory(solveHistoryData);
-        setGhostRecordingCount(ghostData.count);
-
-        // Combine matches and ghost races, then sort by date
-        const pvpMatches: HistoryItem[] = matchesData.matches.map(m => ({ ...m, type: 'pvp' as const }));
-        const ghostRaces: HistoryItem[] = ghostRacesData.races.map(r => ({ ...r, type: 'ghost' as const }));
-        const combined = [...pvpMatches, ...ghostRaces].sort(
-          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-        );
-        setHistoryItems(combined);
-
-        // If logged in and viewing someone else's profile, check available ghosts
-        if (accessToken && user && user.id !== profileData.id) {
-          const availableData = await usersApi.getAvailableGhostsCount(accessToken, profileData.id);
-          if (cancelled) return;
-          setAvailableGhostsCount(availableData.count);
-        }
-      } catch (err) {
-        if (cancelled) return;
-        setError(err instanceof Error ? err.message : 'Failed to load profile');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-
-    if (username) {
-      loadProfile();
-    }
-
-    return () => {
-      cancelled = true;
-    };
-    // Depend on user.id (not the whole user object) so an MMR/profile update that
-    // replaces the user reference doesn't trigger a full refetch.
-  }, [username, accessToken, user?.id]);
-
-  if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center">
-        <p className="text-gray-400">Loading profile...</p>
-      </div>
-    );
-  }
-
-  if (error || !profile) {
-    return (
-      <div className="min-h-screen flex items-center justify-center">
-        <div className="text-center">
-          <p className="text-red-500 mb-4">{error || 'User not found'}</p>
-          <Link href="/" className="text-blue-500 hover:underline">
-            Go home
-          </Link>
-        </div>
-      </div>
-    );
-  }
-
-  // Calculate totals (only 3x3 for now)
-  const stats3x3 = profile.stats.filter(s => s.puzzleSize === '3x3');
-  const totalGames = stats3x3.reduce((sum, s) => sum + s.gamesPlayed, 0);
-  const totalWins = stats3x3.reduce((sum, s) => sum + s.gamesWon, 0);
-  const winRate = totalGames > 0 ? ((totalWins / totalGames) * 100).toFixed(1) : '0';
+  const stats = profile.stats.find(s => s.puzzleSize === '3x3');
+  const championships = achievements.data ?? null;
+  const historyItems: HistoryItem[] = [
+    ...(live.data?.matches || []).map(m => ({ ...m, type: 'pvp' as const })),
+    ...(ghosts.data?.races || []),
+  ].sort((a,b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 
   return (
-    <div className="min-h-screen p-4 md:p-8">
-      <div className="max-w-4xl mx-auto">
-        {/* Back link */}
-        <Link href="/dashboard" className="text-gray-400 hover:text-white mb-6 inline-block">
-          ← Back
-        </Link>
-
-        {/* Profile Header */}
-        <div className="card mb-6">
-          <div className="flex items-center justify-between mb-4">
-            <div className="flex items-center gap-4">
-              <CountryFlag country={profile.country} size="lg" />
-              <div>
-                <h1 className="text-3xl font-bold">{profile.username}</h1>
-                <div className="flex items-center gap-2 mt-1">
-                  <LeagueBadge league={profile.league as LeagueTier} />
-                  <span className="text-gray-400">{profile.mmr} MMR</span>
-                </div>
+    <>
+      <SiteNav />
+      <main className="wrap page profile-page">
+        <div className="profile-summary card">
+          <div className="spread flex-wrap">
+            <div>
+              <div className="row"><CountryFlag country={profile.country} size="lg" />
+                <h1>{profile.username}</h1></div>
+              <div className="row mt-3">
+                <LeagueBadge league={profile.league as LeagueTier} size="sm" />
+                <strong className="digits">{profile.mmr} MMR</strong>
               </div>
             </div>
-
-            <div className="flex items-center gap-2">
-              {/* Direct challenge (they must be online to receive it) */}
-              {user && user.id !== profile.id && (
-                <Link
-                  href={`/challenge?to=${encodeURIComponent(profile.username)}`}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 rounded-lg font-medium transition-all"
-                >
-                  Challenge
+            <div className="row flex-wrap">
+              {other ? <>
+                <Link href={'/challenge?to=' + encodeURIComponent(profile.username)} className="btn btn-primary">
+                  <Swords size={17} /> Challenge
                 </Link>
-              )}
-              {/* Race Against Ghosts Button */}
-              {user && user.id !== profile.id && availableGhostsCount > 0 && (
-                <Link
-                  href={`/solo/race?opponent=${profile.id}`}
-                  className="px-4 py-2 bg-orange-600 hover:bg-orange-700 rounded-lg font-medium transition-all"
-                >
-                  Race Ghost ({availableGhostsCount})
-                </Link>
-              )}
+                {!!available.data?.count && <Link href={'/solo/race?opponent=' + profile.id} className="btn btn-secondary">
+                  <Ghost size={17} /> Race a ghost ({available.data.count})
+                </Link>}
+              </> : user ? <>
+                <Link className="btn btn-secondary" href="/settings"><Settings2 size={17} /> Settings</Link>
+                <Link className="btn btn-primary" href="/dashboard">Play <ArrowRight size={17} /></Link>
+              </> : <Link href="/login" className="btn btn-primary">Sign in to race</Link>}
             </div>
           </div>
+          {available.failed && <SectionError label="available ghosts" retry={available.retry} />}
+          <dl className="profile-numbers">
+            <div><dt>3×3 races</dt><dd>{stats?.gamesPlayed ?? 0}</dd></div>
+            <div><dt>Wins</dt><dd>{stats?.gamesWon ?? 0}</dd></div>
+            <div><dt>Win rate</dt><dd>{stats?.gamesPlayed ? (stats.gamesWon / stats.gamesPlayed * 100).toFixed(1) + '%' : '—'}</dd></div>
+            <div><dt>Recordings</dt><dd>{recordings.data?.count ?? '—'}</dd></div>
+          </dl>
+          {recordings.failed && <SectionError label="recording count" retry={recordings.retry} />}
+        </div>
 
-          <div className="grid grid-cols-4 gap-4 text-center">
-            <div>
-              <p className="text-2xl font-bold">{totalGames}</p>
-              <p className="text-gray-400 text-sm">Games Played</p>
-            </div>
-            <div>
-              <p className="text-2xl font-bold text-green-500">{totalWins}</p>
-              <p className="text-gray-400 text-sm">Wins</p>
-            </div>
-            <div>
-              <p className="text-2xl font-bold">{winRate}%</p>
-              <p className="text-gray-400 text-sm">Win Rate</p>
-            </div>
-            <div>
-              <p className="text-2xl font-bold text-orange-500">{ghostRecordingCount}</p>
-              <p className="text-gray-400 text-sm">Ghost Recordings</p>
-            </div>
-          </div>
+        <div className="card">
+          <div className="spread flex-wrap"><h2>3×3 solves</h2>
+            {stats && <span className="tag">{stats.mmr} MMR · {stats.league}</span>}</div>
+          <dl className="profile-numbers">
+            <div><dt>Completed</dt><dd>{stats?.solvesCompleted ?? 0}</dd></div>
+            <div><dt>Round wins</dt><dd>{stats?.solvesWon ?? 0}</dd></div>
+            <div><dt>Best time</dt><dd>{formatTime(stats?.bestTimeMs ?? null)}</dd></div>
+            <div><dt>Average</dt><dd>{formatTime(stats?.avgTimeMs ?? null)}</dd></div>
+          </dl>
         </div>
 
         {/* In-app badges (league progression) */}
@@ -566,7 +471,7 @@ export default function ProfilePage() {
           const badges = computeBadges({ league: profile.league as LeagueTier });
           if (badges.length === 0) return null;
           return (
-            <div className="card mb-6">
+            <div className="card">
               <h2 className="text-xl font-bold mb-4">Badges</h2>
               <div className="flex flex-wrap gap-3">
                 {badges.map((b) => (
@@ -594,7 +499,7 @@ export default function ProfilePage() {
           const medals = championships?.medals;
           const hasMedals = !!medals && medals.gold + medals.silver + medals.bronze > 0;
           return (
-            <div className="card mb-6 border border-sky-500/30 bg-gradient-to-br from-sky-950/30 to-transparent">
+            <div className="card">
               <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
                 <h2 className="text-xl font-bold">WCA Profile</h2>
                 <a
@@ -626,7 +531,7 @@ export default function ProfilePage() {
               {hasMedals && medals && (
                 <div>
                   <h3 className="text-sm font-semibold text-gray-300 mb-3">Competition Podiums</h3>
-                  <div className="flex gap-8">
+                  <div className="flex flex-wrap gap-8">
                     {([
                       ['🥇', medals.gold, '1st place'],
                       ['🥈', medals.silver, '2nd place'],
@@ -644,194 +549,68 @@ export default function ProfilePage() {
                 </div>
               )}
 
-              {wcaBadges.length === 0 && !hasMedals && (
+              {achievements.failed && <SectionError label="competition results" retry={achievements.retry} />}
+              {achievements.loading && <p role="status">Loading competition results…</p>}
+              {achievements.data && wcaBadges.length === 0 && !hasMedals && (
                 <p className="text-gray-400 text-sm">No championship podiums or records yet.</p>
               )}
             </div>
           );
         })()}
 
-        {/* Stats by Puzzle */}
-        <div className="card mb-6">
-          <h2 className="text-xl font-bold mb-4">Stats by Puzzle</h2>
-          <div className="grid gap-4">
-            {profile.stats.filter(s => s.puzzleSize === '3x3').length === 0 ? (
-              <p className="text-gray-400">No stats yet</p>
-            ) : (
-              profile.stats
-                .filter((stat) => stat.puzzleSize === '3x3')
-                .map((stat) => (
-                  <div key={stat.id} className="bg-gray-800/50 rounded-lg p-4">
-                    <div className="flex justify-between items-center mb-2">
-                      <span className="font-bold text-lg">{stat.puzzleSize}</span>
-                      <div className="flex items-center gap-2">
-                        <LeagueBadge league={stat.league as LeagueTier} size="sm" />
-                        <span className="text-gray-400">{stat.mmr} MMR</span>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-4 gap-2 text-sm">
-                      <div>
-                        <p className="text-gray-400">Games</p>
-                        <p>{stat.gamesPlayed}</p>
-                      </div>
-                      <div>
-                        <p className="text-gray-400">Wins</p>
-                        <p className="text-green-500">{stat.gamesWon}</p>
-                      </div>
-                      <div>
-                        <p className="text-gray-400">Best Time</p>
-                        <p className="text-yellow-500">{formatTime(stat.bestTimeMs)}</p>
-                      </div>
-                      <div>
-                        <p className="text-gray-400">Avg Time</p>
-                        <p>{formatTime(stat.avgTimeMs)}</p>
-                      </div>
-                    </div>
-                  </div>
-                ))
-            )}
-            <p className="text-gray-500 text-sm text-center mt-2">
-              More puzzle sizes (2x2, 4x4, 5x5) coming soon
-            </p>
-          </div>
-        </div>
-
-        {/* MMR History Chart */}
-        <div className="card mb-6">
-          <h2 className="text-xl font-bold mb-4">MMR History</h2>
-          <MmrChart history={mmrHistory} />
-        </div>
-
-        {/* Solve Times Progress */}
-        <div className="card mb-6">
-          <h2 className="text-xl font-bold mb-4">Solve Times</h2>
-          <SolveTimesChart history={solveHistory} />
-        </div>
-
-        {/* Match History */}
-        <div className="card">
-          <h2 className="text-xl font-bold mb-4">Match History</h2>
-          {historyItems.length === 0 ? (
-            <p className="text-gray-400">No matches yet</p>
-          ) : (
-            <div className="space-y-2">
-              {historyItems.map((item) => {
-                if (item.type === 'ghost') {
-                  // Ghost race
-                  const draw = !item.abandoned && (item.outcome === 'draw' || item.myScore === item.opponentScore);
-                  const mmrDelta = item.mmrBefore !== null && item.mmrAfter !== null
-                    ? item.mmrAfter - item.mmrBefore
-                    : null;
-                  return (
-                    <div
-                      key={item.id}
-                      className={`flex items-center justify-between p-3 rounded-lg ${
-                        draw ? 'bg-gray-800/60' : item.won ? 'bg-green-900/20 border border-green-800/30' : 'bg-red-900/20 border border-red-800/30'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <span className={`font-bold ${draw ? 'text-gray-300' : item.won ? 'text-green-500' : 'text-red-500'}`}>
-                          {draw ? 'Draw' : item.won ? 'W' : 'L'}{item.abandoned && ' · Forfeit'}
-                        </span>
-                        <span className={`text-xs px-1.5 py-0.5 rounded ${
-                          item.role === 'racer'
-                            ? 'bg-orange-600/30 text-orange-400'
-                            : 'bg-purple-600/30 text-purple-400'
-                        }`}>
-                          {item.role === 'racer' ? 'vs Ghost' : 'Your Ghost'}
-                        </span>
-                        <span className="text-gray-400 text-sm">{item.puzzleSize}</span>
-                        <span>vs</span>
-                        <Link
-                          href={`/profile/${item.opponent.username}`}
-                          className="text-blue-400 hover:underline"
-                        >
-                          {item.opponent.username}
-                        </Link>
-                        {item.isOldGhost && (
-                          <span className="text-xs text-gray-500">(old)</span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-4">
-                        <span className="font-mono">
-                          {item.myScore} - {item.opponentScore}
-                        </span>
-                        {mmrDelta !== null ? (
-                          <span className={`font-mono ${mmrDelta >= 0 ? 'text-green-500' : 'text-red-500'}`}>
-                            {mmrDelta >= 0 ? '+' : ''}{mmrDelta}
-                          </span>
-                        ) : (
-                          <span className="font-mono text-gray-500">-</span>
-                        )}
-                        <span className="text-gray-500 text-sm">
-                          {formatDate(item.createdAt)}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                } else {
-                  // PvP match
-                  const isPlayer1 = item.player1.id === profile.id;
-                  const opponent = isPlayer1 ? item.player2 : item.player1;
-                  const myScore = isPlayer1 ? item.player1Score : item.player2Score;
-                  const oppScore = isPlayer1 ? item.player2Score : item.player1Score;
-                  const settled = (item.status === 'completed' || item.status === 'forfeited') && !!item.winnerId;
-                  const won = settled && item.winnerId === profile.id;
-                  const label = settled ? (won ? 'W' : 'L') : item.status === 'abandoned' ? 'Abandoned'
-                    : item.status === 'in_progress' ? 'In progress' : 'Pending';
-                  const mmrBefore = isPlayer1 ? item.player1MmrBefore : item.player2MmrBefore;
-                  const mmrAfter = isPlayer1 ? item.player1MmrAfter : item.player2MmrAfter;
-                  const mmrDelta = settled && mmrAfter != null && mmrBefore != null ? mmrAfter - mmrBefore : null;
-
-                  return (
-                    <div
-                      key={item.id}
-                      className={`flex flex-wrap gap-2 items-center justify-between p-3 rounded-lg ${
-                        !settled ? 'bg-gray-800/60' : won ? 'bg-green-900/20 border border-green-800/30' : 'bg-red-900/20 border border-red-800/30'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <span className={`font-bold ${!settled ? 'text-gray-300' : won ? 'text-green-500' : 'text-red-500'}`}>
-                          {label}
-                        </span>
-                        <span className="text-gray-400 text-sm">{item.puzzleSize}</span>
-                        <span>vs</span>
-                        <Link
-                          href={`/profile/${opponent.username}`}
-                          className="text-blue-400 hover:underline"
-                        >
-                          {opponent.username}
-                        </Link>
-                      </div>
-
-                      <div className="flex items-center gap-4">
-                        <span className="font-mono">
-                          {myScore} - {oppScore}
-                        </span>
-                        {mmrDelta != null && (
-                          <span className={`font-mono ${mmrDelta >= 0 ? 'text-green-500' : 'text-red-500'}`}>
-                            {mmrDelta >= 0 ? '+' : ''}{mmrDelta}
-                          </span>
-                        )}
-                        <span className="text-gray-500 text-sm">
-                          {formatDate(item.endedAt || item.createdAt)}
-                        </span>
-                        {settled && <Link
-                          href={`/match/${item.id}/replay`}
-                          className="text-blue-500 hover:text-blue-400 text-sm"
-                        >
-                          View
-                        </Link>}
-                      </div>
-                    </div>
-                  );
-                }
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
+        <section className="card">
+          <h2 className="mb-4">Rating history</h2>
+          {rating.failed ? <SectionError label="rating history" retry={rating.retry} /> :
+            rating.data ? <MmrChart history={rating.data} /> : <p className="muted" role="status">Loading ratings…</p>}
+        </section>
+        <section className="card">
+          <h2 className="mb-4">Solve times</h2>
+          {solves.failed ? <SectionError label="solve times" retry={solves.retry} /> :
+            solves.data ? <SolveTimesChart history={solves.data} /> : <p className="muted" role="status">Loading times…</p>}
+        </section>
+        <section className="card">
+          <h2 className="mb-4">Race history</h2>
+          {live.failed && <SectionError label="live races" retry={live.retry} />}
+          {ghosts.failed && <SectionError label="ghost races" retry={ghosts.retry} />}
+          {(live.loading || ghosts.loading) && <p role="status" className="muted">Loading races…</p>}
+          {live.data && ghosts.data && !historyItems.length && <p className="muted">No races yet.</p>}
+          {historyItems.map(item => <RaceRow key={item.type + item.id} item={item} playerId={profile.id} />)}
+        </section>
+      </main>
+    </>
   );
+}
+
+function RaceRow({ item, playerId }: {item: HistoryItem; playerId: string}) {
+  const ghost = item.type === 'ghost';
+  const first = !ghost && item.player1.id === playerId;
+  const opponent = ghost ? item.opponent : first ? item.player2 : item.player1;
+  const mine = ghost ? item.myScore : first ? item.player1Score : item.player2Score;
+  const theirs = ghost ? item.opponentScore : first ? item.player2Score : item.player1Score;
+  const before = ghost ? item.mmrBefore : first ? item.player1MmrBefore : item.player2MmrBefore;
+  const after = ghost ? item.mmrAfter : first ? item.player1MmrAfter : item.player2MmrAfter;
+  const settled = ghost || (['completed','forfeited'].includes(item.status) && !!item.winnerId);
+  const draw = ghost && !item.abandoned && (item.outcome === 'draw' || mine === theirs);
+  const won = ghost ? item.won : item.winnerId === playerId;
+  const label = !settled ? item.status === 'abandoned' ? 'Closed' : item.status === 'in_progress' ? 'Playing' : 'Pending'
+    : draw ? 'Draw' : won ? 'Win' : 'Loss';
+  const change = settled && before != null && after != null ? after - before : null;
+  const mode = ghost ? item.role === 'ghost' ? 'As a ghost' : 'Vs ghost' : 'Live';
+  const forfeit = ghost ? item.abandoned : item.status === 'forfeited';
+  const date = formatDate(ghost ? item.createdAt : item.endedAt || item.createdAt);
+  return <div className="race-row digits">
+    <strong className={!settled || draw ? 'muted' : won ? 'success' : 'danger'}>{label}</strong>
+    <div>
+      <Link href={'/profile/' + encodeURIComponent(opponent.username)}>{opponent.username}</Link>
+      <small>{mode} · {item.puzzleSize}{forfeit && ' · Forfeit'}{ghost && item.isOldGhost && ' · Older recording'}</small>
+    </div>
+    <span>{mine} – {theirs}</span>
+    <div>
+      <span className={change == null || change === 0 ? 'muted' : change > 0 ? 'success' : 'danger'}>
+        {change == null ? '—' : (change > 0 ? '+' : '') + change + ' MMR'}</span>
+      <small>{date}</small>
+    </div>
+    {!ghost && settled && <Link className="icon-btn" href={'/match/' + item.id + '/replay'}
+      title="View replay" aria-label={'View replay against ' + opponent.username}><Film size={17} /></Link>}
+  </div>;
 }
