@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowRight, Check, HelpCircle, RotateCcw, X } from 'lucide-react';
+import { PracticeBot, undoTurns } from './PracticeBot';
 import { useKeybindings } from '@/hooks/useKeybindings';
 import { useCubePrefs } from '@/stores/cubePrefs';
 import { resolveFinish, TwistyCube, type TwistyCubeHandle } from './TwistyCube';
@@ -27,14 +28,20 @@ export function shortKey(bindings: Record<string,string>, move: string) {
   return /^[A-Z]$/.test(key) ? '⇧' + key : key.toUpperCase();
 }
 
-export function TurnPad({ onMove, bindings, disabled, compact = false }: {
+export function TurnPad({ onMove, bindings, disabled, compact = false, hint }: {
   onMove: (move: string) => void;
   bindings: Record<string, string>;
   disabled?: boolean;
   compact?: boolean;
+  hint?: string;
 }) {
   const [mode, setMode] = useState<keyof typeof groups>('Faces');
   const [help, setHelp] = useState(false);
+  useEffect(() => {
+    if (!hint) return;
+    const face = hint.replace(/['2]$/, '');
+    setMode(groups.Rotate.includes(face) ? 'Rotate' : groups.Wide.includes(face) ? 'Wide' : 'Faces');
+  }, [hint]);
   return (
     <div className={compact ? 'turn-pad compact' : 'turn-pad'}>
       <div className="spread pad-head">
@@ -59,6 +66,7 @@ export function TurnPad({ onMove, bindings, disabled, compact = false }: {
           const key = shortKey(bindings, token);
           return (
             <button key={token} type="button" className="turn-key" aria-label={'Turn ' + token}
+              aria-current={hint === token ? 'step' : undefined}
               disabled={disabled} title={key ? token + ' · ' + key : token}
               onClick={() => onMove(token)}>
               <span>{face}{suffix === "'" ? '′' : suffix}</span>{key && <kbd>{key}</kbd>}
@@ -91,7 +99,7 @@ export type Turn = { seq: number; move: string; tMs: number };
 export type SolveResult = { time: number | null; moves: Turn[]; turns: number };
 
 export function SolveBoard({ size, scramble, inspectionAt, serverStart, onClockStart, onTurn, onFinish,
-  paused, timer = true, opponent, status, initialMoves = [] }: {
+  paused, timer = true, opponent, status, initialMoves = [], bot }: {
   size: PuzzleSize;
   scramble: string;
   inspectionAt: number;
@@ -104,6 +112,7 @@ export function SolveBoard({ size, scramble, inspectionAt, serverStart, onClockS
   opponent?: ReactNode;
   status?: ReactNode;
   initialMoves?: string[];
+  bot?: { target: number; hints: boolean };
 }) {
   const { colors, logo, speed } = useCubePrefs();
   const cube = useRef<TwistyCubeHandle>(null);
@@ -117,6 +126,8 @@ export function SolveBoard({ size, scramble, inspectionAt, serverStart, onClockS
   const [moves, setMoves] = useState<string[]>(initialMoves);
   const [confirmDnf, setConfirmDnf] = useState(false);
   const canTurn = ready && !paused && !finishing;
+  const hint = bot?.hints ? undoTurns(scramble, moves)[0] : undefined;
+  const deadline = bot && start ? start + bot.target : 0;
 
   useEffect(() => {
     const begin = (time: number) => {
@@ -134,6 +145,7 @@ export function SolveBoard({ size, scramble, inspectionAt, serverStart, onClockS
     if (!canTurn || ending.current || !cube.current?.isReady()) return;
     setConfirmDnf(false);
     const at = Date.now();
+    if (deadline && at > deadline) return;
     if (!started.current && !/^[xyz]/.test(token)) {
       started.current = Math.min(at, inspectionAt + INSPECTION_DURATION_MS);
       setStart(started.current);
@@ -159,6 +171,15 @@ export function SolveBoard({ size, scramble, inspectionAt, serverStart, onClockS
     setMoves(turns.map(t => t.move));
     onFinish({ time, moves: turns, turns: turns.filter(t => !/^[xyz]/.test(t.move)).length });
   };
+  // Only local bot rounds have a time limit. Check any pending final animation
+  // using its input timestamp, just as for an explicit Space press.
+  const finishRef = useRef(finish);
+  finishRef.current = finish;
+  useEffect(() => {
+    if (!deadline || !canTurn) return;
+    const timeout = setTimeout(() => void finishRef.current(), Math.max(0, deadline - Date.now()));
+    return () => clearTimeout(timeout);
+  }, [deadline, canTurn]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (event.code !== 'Space' || document.querySelector('dialog[open]') || event.repeat || event.ctrlKey || event.metaKey || event.altKey ||
@@ -179,19 +200,20 @@ export function SolveBoard({ size, scramble, inspectionAt, serverStart, onClockS
           <strong className="clock-face">{!timer && start ? '•••' : <Clock start={start || inspectionAt} inspection={!start} />}</strong>
           <span className="digits muted">{moves.filter(m => !/^[xyz]/.test(m)).length} turns</span>
         </div>
-        <div className={opponent ? 'round-cubes with-rival' : 'round-cubes'}>
+        <div className={opponent || bot ? 'round-cubes with-rival' : 'round-cubes'}>
           <TwistyCube ref={cube} puzzleSize={size} scramble={scramble} moves={moves} faceColors={colors}
             animationSpeed={speed} logoUrl={logo} className="player-cube" onReadyChange={setReady}
             onSolved={() => void finish()} />
-          {opponent}
+          {bot ? <PracticeBot scramble={scramble} start={start} target={bot.target} /> : opponent}
         </div>
         <div className="solve-tip">
-          {status || (finishing ? 'Checking your result…' : start ? 'The clock stops when you solve the cube.' :
+          {status || (finishing ? 'Checking your result…' : hint ?
+            <span>{start ? 'Next turn' : 'Start with the highlighted turn'} <strong className="accent">{hint}</strong></span> : start ? 'The clock stops when you solve the cube.' :
             'Turn a face to start, or wait for the countdown to end.')}
         </div>
       </section>
       <div className="board-panel">
-        <TurnPad onMove={move} bindings={bindings} disabled={!canTurn || !isLoaded} />
+        <TurnPad hint={hint} onMove={move} bindings={bindings} disabled={!canTurn || !isLoaded} />
         <div className="scramble-strip">
           <span className="overline muted">Scramble</span>
           <p className="scramble-text">{scramble}</p>

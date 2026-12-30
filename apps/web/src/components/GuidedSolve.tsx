@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useRef, useState } from 'react';
 import { ArrowRight, Check, RotateCcw, Undo2 } from 'lucide-react';
 import { TwistyCube, type TwistyCubeHandle } from './TwistyCube';
@@ -39,8 +40,9 @@ export function GuidedSolve({ onPractice }: { onPractice: () => void }) {
       <span className="overline accent">{done ? 'Solved' : 'Three-turn warm-up'}</span>
       <h2>{done ? 'That’s a solve.' : 'Try three turns.'}</h2>
       {done ? <>
-        <p>The timer stops automatically when all six faces match. Try a full scramble when you’re ready.</p>
-        <button className="btn btn-primary btn-lg" onClick={onPractice}>Free practice <ArrowRight size={18} /></button>
+        <p>All six faces match. Now race a bot on short scrambles, or try a full cube at your own pace.</p>
+        <Link href="/zen/race" className="btn btn-primary btn-lg">Race the bot <ArrowRight size={18} /></Link>
+        <button className="btn btn-secondary" onClick={onPractice}>Free practice</button>
         <button className="text-link" onClick={restart}><RotateCcw size={16} /> Do it again</button>
       </> : <>
         <p>Tap the highlighted turn or press its key. Clockwise means as you look directly at that face.</p>

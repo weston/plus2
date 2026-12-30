@@ -6,8 +6,6 @@ import './plus2.css';
 import { CubePreferenceSync } from '@/stores/cubePrefs';
 import { IncomingChallengeBanner } from '@/components/IncomingChallengeBanner';
 
-
-
 export const metadata: Metadata = {
   title: 'Plus2 · Speedcubing races',
   description: 'Turn a virtual 3×3 on your phone or keyboard. Practice, challenge a friend or race for a place on the leaderboard.',

@@ -715,3 +715,22 @@ button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible,s
  .replay-controls .btn { padding-inline:12px; font-size:.84rem; }
  .replay-controls .segmented > button { padding:10px 12px; }
 }
+
+/* Local practice race */
+.bot-setup h1 { margin-bottom:0; }
+.bot-preview { height:clamp(138px,24svh,235px); }
+.bot-setup fieldset { margin:21px auto 15px; }
+.bot-setup legend { font-size:.85rem; font-weight:650; margin:0 auto 8px; }
+.bot-setup .segmented button { min-height:42px; padding-inline:16px; }
+.bot-setup .segmented button[aria-pressed=true] { color:var(--accent); }
+.bot-setup label { cursor:pointer; font-size:.9rem; min-height:36px; }
+.bot-setup input { width:18px; height:18px; accent-color:var(--accent); }
+.bot-setup .actions { margin-top:16px; }
+.turn-key[aria-current=step]:enabled { background:var(--accent); color:var(--accent-contrast); border-color:var(--accent); }
+.turn-key[aria-current=step]:enabled kbd { color:inherit; background:#0001; border-color:#0003; }
+@media(max-width:420px) {
+ .bot-setup .segmented button { font-size:.77rem; padding-inline:8px; }
+}
+@media(max-width:355px) {
+ .bot-setup .segmented button { font-size:.7rem; padding-inline:5px; }
+}

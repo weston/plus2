@@ -141,6 +141,7 @@ function Practice() {
               <button className="btn btn-primary btn-lg" onClick={begin} disabled={!ready || !scramble}>
                 <Play size={18} fill="currentColor" /> Start solve <kbd className="desktop-only">Space</kbd>
               </button>
+              <Link className="btn btn-secondary" href="/zen/race">Race the bot <ArrowRight size={16} /></Link>
               <button className="text-link" onClick={() => setLesson(true)}><BookOpen size={16} /> Learn in three turns</button>
             </div>
             <div>

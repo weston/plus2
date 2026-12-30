@@ -64,6 +64,38 @@ test('Plus2 in Chromium', {timeout: 240000}, async suite => {
     await page.locator('canvas').first().waitFor();
   });
 
+  await suite.test('practice race, recover a mistaken turn, win and restart as a guest', async t => {
+    const page = await pageFor(t, null, '/zen/race');
+    const suggested = page.locator('.turn-key[aria-current="step"]');
+    await click(page, 'Start practice race');
+    for (let round = 1; round <= WINS_NEEDED; round++) {
+      await ready(page);
+      if (round === 1) {
+        const original = await suggested.getAttribute('aria-label');
+        await page.keyboard.press('t');
+        await suggested.and(page.getByRole('button', {name: "Turn x'", exact: true})).click();
+        await suggested.and(page.getByRole('button', {name: original, exact: true})).waitFor();
+        assert.equal(await suggested.getAttribute('aria-label'), original);
+      }
+      for (let i = 0; i < 4; i++) await suggested.click();
+      if (round < WINS_NEEDED) {
+        await visible(page, 'Round won');
+        await click(page, 'Next round');
+      }
+    }
+    await visible(page, 'You beat the bot!');
+    await click(page, 'Race again');
+    await visible(page, 'Round 1');
+    await click(page, 'End race');
+    await page.getByLabel('Highlight the next turn').uncheck();
+    await click(page, '3 seconds');
+    await click(page, 'Start practice race');
+    await ready(page);
+    assert.equal(await suggested.count(), 0);
+    await click(page, 'Turn R');
+    await visible(page, 'Round lost');
+  });
+
   await suite.test('queue, reload, finish, replay, rematch and find someone new', async t => {
     const [a, b] = await Promise.all(['Cubed', 'Tempo'].map(account));
     const p = await pageFor(t, a, '/dashboard', {width: 1360, height: 900});

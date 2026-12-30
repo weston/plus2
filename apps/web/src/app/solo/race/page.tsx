@@ -71,10 +71,10 @@ function GhostRace() {
     <button className="btn btn-primary" onClick={race.retryResult}>Retry save</button>
   </RaceNotice>;
   if (race.noGhosts) return <RaceNotice icon={<Search />} title="No opponent available"
-    detail="No live player or unseen recording is available near your rating. Search again, or record five unrated solves for someone else to race.">
-    <Link href="/dashboard?play=1" className="btn btn-primary btn-lg">Search again <ArrowRight size={18} /></Link>
+    detail="No live player or new recording is available near your rating. Play an unrated practice race right away.">
+    <Link href="/zen/race" className="btn btn-primary btn-lg">Race the bot <ArrowRight size={18} /></Link>
+    <Link href="/dashboard?play=1" className="btn btn-secondary">Search again</Link>
     <Link href="/solo?auto=1" className="btn btn-secondary">Record five solves</Link>
-    <Link href="/zen" className="btn btn-secondary">Practice instead</Link>
   </RaceNotice>;
   if (race.error) return <RaceNotice title="Race unavailable" detail={race.error}>
     <button className="btn btn-primary" onClick={() => connected ? startRace('3x3', opponent) : window.location.reload()}>
