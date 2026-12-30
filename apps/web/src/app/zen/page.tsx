@@ -11,6 +11,7 @@ import { TwistyCube } from '@/components/TwistyCube';
 import { useCubePrefs } from '@/stores/cubePrefs';
 import { useAuthStore } from '@/stores/auth';
 import { GuidedSolve } from '@/components/GuidedSolve';
+import { PracticeReview } from '@/components/ReplayControls';
 
 type Attempt = SolveResult & { id: number; scramble: string };
 
@@ -35,7 +36,7 @@ function Practice() {
   const [started, setStarted] = useState(0);
   const [times, setTimes] = useState<Attempt[]>([]);
   const [resultId, setResultId] = useState<number | null>(null);
-  const [error, setError] = useState('');
+  const [reviewing, review] = useState<Attempt | null>(null);
   const last = times.find(t => t.id === resultId);
   const sequence = useRef(0);
   const [ready, setReady] = useState(false);
@@ -47,7 +48,6 @@ function Practice() {
   }, []);
 
   const shuffle = () => {
-    setError('');
     setStarted(0);
     setResultId(null);
     setScramble(generateScramble('3x3'));
@@ -66,19 +66,9 @@ function Practice() {
     setStarted(0);
   }
 
-  function review(row: Attempt) {
-    try {
-      localStorage.setItem('plus2-review', JSON.stringify({
-        puzzleSize: '3x3', scramble: row.scramble, moves: row.moves.map(m => m.move),
-        timeMs: row.time, title: 'Practice solve',
-      }));
-      window.open('/review', '_blank', 'noopener');
-    } catch { setError('Your browser needs local storage to open a replay.'); }
-  }
-
   useEffect(() => {
     function press(event: KeyboardEvent) {
-      if (lesson || event.repeat || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (reviewing || lesson || event.repeat || event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.target instanceof HTMLElement && event.target.closest('input, textarea, select, [contenteditable="true"]')) return;
       if (event.code === 'Escape' && started) { event.preventDefault(); setStarted(0); }
       if (!started && event.code === 'Space') {
@@ -134,7 +124,7 @@ function Practice() {
                   shuffle();
                 }}><Trash2 size={14} />Delete</button>
               </div>
-              {error && <p role="alert" className="danger">{error}</p>}
+
             </div>
             <div>
               <TwistyCube puzzleSize="3x3" scramble={last.scramble} moves={last.moves.map(m => m.move)}
@@ -195,6 +185,7 @@ function Practice() {
           </div>
         </>}
       </>}
+      {reviewing && <PracticeReview attempt={reviewing} onClose={() => review(null)} />}
     </main>
   </>;
 }

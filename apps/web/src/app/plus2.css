@@ -665,3 +665,53 @@ button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible,s
 @media(prefers-reduced-motion:reduce) {
  *,*::before,*::after { scroll-behavior:auto !important; transition-duration:0s !important; }
 }
+
+/* Live and practice replays */
+.replay-page { max-width:960px; }
+.replay-page .page-heading { margin-bottom:0; padding-bottom:24px; border-bottom:1px solid var(--card-border); }
+.replay-page .scoreline { padding:20px 0 5px; }
+.replay-winner { color:var(--accent); font-size:.86rem; overflow-wrap:anywhere; }
+.round-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(114px,1fr)); margin:24px 0 14px; gap:9px; }
+.round-options button { border:1px solid var(--card-border); border-radius:var(--btn-radius); background:var(--card-bg); padding:12px 6px; font-size:.86rem; font-weight:620; }
+.round-options button > span { display:block; font-size:.77rem; margin-top:4px; color:var(--text-muted); }
+.round-options button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); }
+.paired-cubes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px; }
+.replay-name,.replay-player-footer { display:flex; gap:8px; align-items:center; flex-wrap:wrap; justify-content:center; }
+.replay-name a { font-weight:650; overflow-wrap:anywhere; }
+.replay-name a:hover { color:var(--accent); }
+.replay-cube { height:clamp(180px,27vw,292px); margin-block:10px; }
+.replay-player-footer strong { font:700 1.65rem var(--display); }
+.replay-player-footer .muted { font-size:.8rem; }
+.move-log,.replay-scramble { color:var(--text-muted); font:.78rem/1.7 var(--mono); overflow-wrap:anywhere; }
+.move-log { margin-top:14px; max-height:94px; overflow:auto; }
+.move-log .done { color:var(--text); }
+.move-log span[aria-current=true] { color:var(--accent); font-weight:800; text-decoration:underline; }
+.replay-scramble { margin:20px auto 0; text-align:center; }
+.replay-scramble .overline { font-family:'Inter Variable',sans-serif; padding-right:7px; }
+.replay-controls { border-top:1px solid var(--card-border); margin-top:18px; padding-top:15px; }
+.replay-controls input { flex:1; height:28px; accent-color:var(--accent); cursor:pointer; }
+.replay-controls .spread { justify-content:center; flex-wrap:wrap; margin-top:12px; }
+.replay-controls .spread .row { gap:5px; }
+.replay-controls .btn { width:102px; }
+.replay-controls .segmented > button { padding:11px 14px; }
+.review-panel { width:min(640px,100% - 32px); padding:20px 26px; }
+.review-panel .review-cube { height:min(40svh,380px); }
+.review-panel h2 { font-size:1.5rem; margin:0; }
+.review-panel .replay-controls .row { margin-top:0; }
+@media(max-width:600px){
+ .round-options { grid-template-columns:repeat(auto-fit,minmax(86px,1fr)); }
+ .round-options button > span { font-size:.7rem; }
+ .paired-cubes { gap:12px; }
+ .replay-main { padding:16px 12px; }
+ .replay-name,.replay-player-footer { flex-direction:column; gap:4px; }
+ .replay-cube { height:clamp(125px,41vw,175px); }
+ .replay-name a { font-size:.88rem; text-overflow:ellipsis; max-width:100%; overflow:hidden; white-space:nowrap; }
+ .replay-player-footer strong { font-size:1.4rem; }
+ .move-log,.replay-scramble { font-size:.72rem; }
+ .move-log { margin-top:9px; max-height:78px; }
+ .review-panel { padding:15px; }
+ .review-panel .review-cube { height:min(36svh,320px); }
+ .replay-controls .spread .row { gap:3px; max-width:100%; }
+ .replay-controls .btn { padding-inline:12px; font-size:.84rem; }
+ .replay-controls .segmented > button { padding:10px 12px; }
+}
