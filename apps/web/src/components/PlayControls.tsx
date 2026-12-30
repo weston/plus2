@@ -91,7 +91,7 @@ export type Turn = { seq: number; move: string; tMs: number };
 export type SolveResult = { time: number | null; moves: Turn[]; turns: number };
 
 export function SolveBoard({ size, scramble, inspectionAt, serverStart, onClockStart, onTurn, onFinish,
-  paused, timer = true, opponent, status }: {
+  paused, timer = true, opponent, status, initialMoves = [] }: {
   size: PuzzleSize;
   scramble: string;
   inspectionAt: number;
@@ -103,16 +103,18 @@ export function SolveBoard({ size, scramble, inspectionAt, serverStart, onClockS
   timer?: boolean;
   opponent?: ReactNode;
   status?: ReactNode;
+  initialMoves?: string[];
 }) {
   const { colors, logo, speed } = useCubePrefs();
   const cube = useRef<TwistyCubeHandle>(null);
-  const log = useRef<Turn[]>([]);
+  const [restored] = useState(() => initialMoves.map((move, i) => ({ seq: i + 1, move, tMs: 0 })));
+  const log = useRef<Turn[]>(restored);
   const started = useRef(0);
   const ending = useRef(false);
   const [ready, setReady] = useState(false);
   const [finishing, setFinishing] = useState(false);
   const [start, setStart] = useState(0);
-  const [moves, setMoves] = useState<string[]>([]);
+  const [moves, setMoves] = useState<string[]>(initialMoves);
   const [confirmDnf, setConfirmDnf] = useState(false);
   const canTurn = ready && !paused && !finishing;
 

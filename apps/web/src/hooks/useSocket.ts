@@ -54,7 +54,11 @@ function teardownSocket() {
   if (shared.clockSyncInterval) clearInterval(shared.clockSyncInterval);
   shared.socket.removeAllListeners();
   shared.socket.disconnect();
-  useGameStore.getState().clearScheduledMoves();
+  useGameStore.getState().reset();
+  useChatStore.getState().resetMatchChat();
+  useChatStore.getState().leave();
+  useChallengeStore.getState().setChallenge(null);
+  useChallengeStore.getState().setIncoming(null);
 }
 
 /**
@@ -126,9 +130,12 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     // subscriptions the server won't restore on its own — but only the ones
     // actually in use, so a fresh first connection doesn't spam.
     const game = useGameStore.getState();
-    if (game.phase === 'queuing') {
-      socket.emit('queue_join', { puzzleSize: game.puzzleSize });
+    if (game.phase === 'queuing' && game.searchId) {
+      socket.emit('queue_join', { puzzleSize: game.puzzleSize, searchId: game.searchId });
+    } else if (game.disconnected && game.matchId && game.phase !== 'match_complete') {
+      socket.emit('match_rejoin', {});
     }
+    useGameStore.setState({ disconnected: false });
     if (useChatStore.getState().joined) {
       socket.emit('chat_join', {});
     }
@@ -139,7 +146,11 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     // server middleware rejecting a stale token. An auth rejection leaves the
     // socket inactive until ensureSocket()/the auth-store subscription revives
     // it with a fresh token.
-    console.error('Socket connect_error:', err.message);
+    const game = useGameStore.getState();
+    if (game.phase === 'queuing') {
+      useGameStore.setState({ phase: 'idle', searchId: null, lobbyError: 'Connection failed. Try searching again.' });
+    }
+    console.error('Socket connection failed:', err.message);
   });
 
   socket.on('disconnect', (reason) => {
@@ -150,6 +161,7 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     // Pending scheduled opponent moves are for a live round; drop them. On
     // reconnect the server resyncs the round (including a move replay).
     useGameStore.getState().clearScheduledMoves();
+    useGameStore.setState({ disconnected: true, searchStarted: null, rematch: 'available' });
 
     // 'io server disconnect' = the server closed us (e.g. an expired access
     // token mid-session). socket.io does NOT auto-reconnect after a
@@ -170,23 +182,51 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     useGameStore.getState().updateServerOffset(serverOffsetSample);
   });
 
-  socket.on('error', (data: { code: string; message: string }) => {
-    console.error('Socket error:', data);
-    // Handle challenge-related errors
-    if (data.code === 'CHALLENGE_NOT_FOUND' || data.code === 'CANNOT_JOIN_OWN' || data.code === 'CHALLENGE_ERROR') {
-      useChallengeStore.getState().setError(data.message);
+  socket.on('error', (data: { code: string; message: string; searchId?: string }) => {
+    const game = useGameStore.getState();
+    if (data.code === 'QUEUE_ERROR') {
+      if (data.searchId && data.searchId !== game.searchId) return;
+      useGameStore.setState({ phase: 'idle', searchId: null, searchStarted: null, lobbyError: data.message });
+    } else if (data.code === 'REMATCH_ERROR') {
+      useGameStore.setState({ rematch: 'closed', lobbyError: data.message });
+    } else if (data.code.startsWith('CHALLENGE_') || data.code.startsWith('TARGET_') ||
+        ['CANNOT_JOIN_OWN', 'CANNOT_CHALLENGE_SELF', 'IN_MATCH', 'INVALID_PUZZLE'].includes(data.code)) {
+      useChallengeStore.setState({error: data.message, challenge: null});
+    } else if (data.code === 'AUTH_INVALID' || data.code === 'AUTH_REQUIRED') {
+      useGameStore.setState({ lobbyError: 'Sign in again to play.', searchId: null, phase: 'idle' });
     }
   });
 
-  // Queue events
+  // A late acknowledgement may belong to a search the user has cancelled.
   socket.on('queue_joined', (data: ServerEvents['queue_joined']) => {
     const game = useGameStore.getState();
-    game.setPhase('queuing');
-    game.setQueueInfo(data.position, data.estimatedWait);
+    if (game.phase !== 'queuing' || (data.searchId && game.searchId !== data.searchId)) return;
+    useGameStore.setState({
+      searchStarted: Date.now(), queuePosition: data.position, estimatedWait: data.estimatedWait,
+    });
+  });
+  socket.on('queue_left', (data: ServerEvents['queue_left']) => {
+    const game = useGameStore.getState();
+    if (game.phase !== 'queuing' || data?.searchId !== game.searchId) return;
+    game.reset();
+  });
+  socket.on('queue_fallback', (data: ServerEvents['queue_fallback']) => {
+    const game = useGameStore.getState();
+    if (game.phase !== 'queuing' || data.searchId !== game.searchId) return;
+    useGameStore.setState({ phase: 'finding_ghost', searchId: null, searchStarted: null });
   });
 
-  socket.on('queue_left', () => {
-    useGameStore.getState().setPhase('idle');
+  for (const [event, rematch] of [
+    ['rematch_waiting', 'waiting'], ['rematch_invite', 'invited'], ['rematch_closed', 'closed'],
+  ] as const) {
+    socket.on(event, (data: { matchId: string }) => {
+      if (useGameStore.getState().matchId === data.matchId) useGameStore.setState({ rematch });
+    });
+  }
+  socket.on('match_unavailable', (data: ServerEvents['match_unavailable']) => {
+    const game = useGameStore.getState();
+    if (data.matchId && data.matchId !== game.matchId) return;
+    if (game.phase !== 'match_complete') useGameStore.setState({ unavailable: true, lobbyError: data.message || null });
   });
 
   // Match events
@@ -211,6 +251,8 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     challengeStore.setIncoming(null);
     useChatStore.getState().resetMatchChat();
 
+    useGameStore.getState().clearScheduledMoves();
+    useGameStore.getState().setPuzzleSize(data.puzzleSize);
     useGameStore.getState().startMatch(
       data.matchId,
       {
@@ -248,6 +290,7 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
       data.inspectionStartServerMs,
       data.inspectionEndServerMs
     );
+    if (data.myMoves) useGameStore.setState({ myMoves: data.myMoves });
   });
 
   socket.on('inspection_end', (data: { solveStartsAt?: number; solveStartServerMs?: number; solveId?: string }) => {
@@ -256,8 +299,9 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     // Guard like the solo/ghost handlers: an early finisher is already in
     // 'waiting_opponent', so a late inspection_end must not knock them back
     // into 'solving' with a phantom running timer.
+    if (data.solveId && data.solveId !== game.solveId) return;
     if (game.phase === 'inspecting') {
-      game.startSolve(Date.now());
+      game.startSolve(data.solveStartServerMs ? data.solveStartServerMs - game.serverOffsetMs : Date.now());
     }
     // Also start opponent's timer if they haven't made a move yet
     // This ensures both timers start when inspection ends
@@ -274,8 +318,11 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     // opponent-side replay order. Only anchor here if no move set one yet
     // (e.g. the solve was started by inspection ending).
     const game = useGameStore.getState();
+    if (data.solveId && data.solveId !== game.solveId) return;
     if (game.myLocalSolveStartPerf === null) {
-      game.setMySolveStart(data.solveStartServerMs, performance.now());
+      const startMs = data.solveStartServerMs - game.serverOffsetMs;
+      game.setMySolveStart(data.solveStartServerMs, performance.now() + startMs - Date.now());
+      if (game.phase === 'inspecting' || game.phase === 'solving') game.startSolve(startMs);
     }
   });
 
@@ -333,6 +380,7 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
   });
 
   socket.on('match_end', (data: ServerEvents['match_end']) => {
+    useGameStore.setState({forfeited: !!data.forfeit, opponentAway: false});
     useGameStore.getState().setMatchComplete(
       data.winner,
       data.mmrDelta,
@@ -343,7 +391,8 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     void refreshGlobalRating();
   });
 
-  socket.on('opponent_disconnect', () => {});
+  socket.on('opponent_disconnect', () => useGameStore.setState({ opponentAway: true }));
+  socket.on('opponent_reconnect', () => useGameStore.setState({ opponentAway: false }));
 
   // Another of this user's tabs took over the match — this tab's socket was
   // detached. Reset local match state so a stale /match page redirects away
@@ -353,15 +402,17 @@ function registerHandlers(socket: Socket, shared: SharedSocket) {
     if (game.matchId === data.matchId) {
       console.log('[SYNC] Match taken over by another tab — detaching this one');
       game.reset();
+      useGameStore.setState({unavailable: true});
     }
   });
 
   // Challenge events
-  socket.on('challenge_created', (data: { code: string; puzzleSize: PuzzleSize; targetUsername?: string | null }) => {
+  socket.on('challenge_created', (data: { code: string; puzzleSize: PuzzleSize; targetUsername?: string | null; expiresAt?: number }) => {
     useChallengeStore.getState().setChallenge({
       code: data.code,
       puzzleSize: data.puzzleSize,
       targetUsername: data.targetUsername ?? null,
+      expiresAt: data.expiresAt,
     });
     useChallengeStore.getState().setDeclinedBy(null);
   });
@@ -426,12 +477,22 @@ export function useSocket() {
 
   // Actions
   const joinQueue = useCallback((size: PuzzleSize) => {
-    ensureSocket()?.emit('queue_join', { puzzleSize: size });
+    const socket = ensureSocket();
+    const game = useGameStore.getState();
+    if (!socket || !['idle', 'match_complete'].includes(game.phase)) return;
+    const searchId = crypto.randomUUID();
+    game.reset();
+    useGameStore.setState({ phase: 'queuing', puzzleSize: size, searchId });
+    // A socket that is connecting will join in its connect handler.
+    if (socket.connected) socket.emit('queue_join', { puzzleSize: size, searchId });
   }, []);
 
   const leaveQueue = useCallback(() => {
-    ensureSocket()?.emit('queue_leave', {});
-    useGameStore.getState().setPhase('idle');
+    const game = useGameStore.getState();
+    if (game.phase !== 'queuing') return;
+    const socket = ensureSocket();
+    if (socket?.connected) socket.emit('queue_leave', { searchId: game.searchId });
+    game.reset();
   }, []);
 
   const sendReady = useCallback(() => {
@@ -471,6 +532,7 @@ export function useSocket() {
       : 0; // Default to 0 if not yet started (first non-rotation move will trigger solve start)
 
     socket.emit('move', {
+      solveId: state.solveId,
       seq,
       move,
       tMs,
@@ -479,23 +541,25 @@ export function useSocket() {
 
   const sendSolveComplete = useCallback((timeMs: number | null, solvedMoveCount?: number) => {
     // Send the already-calculated time - server will pass it through to both players
-    ensureSocket()?.emit('solve_complete', { timeMs, solvedMoveCount });
+    ensureSocket()?.emit('solve_complete', { solveId: useGameStore.getState().solveId, timeMs, solvedMoveCount });
   }, []);
 
   const sendRematch = useCallback(() => {
+    const game = useGameStore.getState();
     const socket = ensureSocket();
-    if (socket) {
-      socket.emit('rematch', {});
-      useGameStore.getState().reset();
-    }
+    if (game.phase !== 'match_complete' || !game.matchId || !socket?.connected ||
+        game.rematch === 'closed' || game.rematch === 'waiting') return;
+    useGameStore.setState({ rematch: 'waiting', lobbyError: null });
+    socket.emit('rematch', { matchId: game.matchId });
   }, []);
 
-  const sendRequeue = useCallback(() => {
-    const socket = ensureSocket();
-    if (socket) {
-      socket.emit('requeue', {});
-      useGameStore.getState().reset();
+  const cancelRematch = useCallback(() => {
+    const game = useGameStore.getState();
+    if (game.phase !== 'match_complete') return;
+    if (game.rematch === 'waiting' || game.rematch === 'invited') {
+      ensureSocket()?.emit('rematch_cancel', { matchId: game.matchId });
     }
+    useGameStore.setState({ rematch: 'closed' });
   }, []);
 
   // Challenge actions
@@ -551,7 +615,7 @@ export function useSocket() {
     sendMove,
     sendSolveComplete,
     sendRematch,
-    sendRequeue,
+    cancelRematch,
     // Challenge
     challenge,
     challengeError,

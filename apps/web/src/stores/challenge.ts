@@ -5,6 +5,7 @@ import type { PuzzleSize, LeagueTier } from '@plus2/shared';
 
 export interface ChallengeInfo {
   code: string;
+  expiresAt?: number;
   puzzleSize: PuzzleSize;
   // Set when this is a direct challenge to a specific player.
   targetUsername?: string | null;
@@ -12,6 +13,7 @@ export interface ChallengeInfo {
 
 export interface IncomingChallenge {
   code: string;
+  expiresAt?: number;
   puzzleSize: PuzzleSize;
   from: { id: string; username: string; mmr: number; league: LeagueTier; country?: string | null };
 }

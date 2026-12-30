@@ -3,466 +3,215 @@
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
+import { ArrowRight, ArrowUpRight, Box, ChevronRight, CircleDot, Ghost, History, LoaderCircle,
+  Play, Radio, Timer, Trophy, Users, X } from 'lucide-react';
+import { RANKED_HUMAN_WAIT_MS, WINS_NEEDED, type LeagueTier } from '@plus2/shared';
 import { useAuthStore } from '@/stores/auth';
 import { useGameStore } from '@/stores/game';
-import { useChatStore } from '@/stores/chatroom';
-import { useCubePrefs, DEFAULT_CUBE_COLORS } from '@/stores/cubePrefs';
 import { useSocket } from '@/hooks/useSocket';
-import { CountryFlag } from '@/components/CountryFlag';
 import { LeagueBadge } from '@/components/LeagueBadge';
-import { usersApi, matchesApi, GhostRace } from '@/lib/api';
-import { RANKED_HUMAN_WAIT_MS } from '@plus2/shared';
-import type { PuzzleSize, LeagueTier } from '@plus2/shared';
+import { usersApi, matchesApi, type UserProfile } from '@/lib/api';
+import { SiteNav } from '@/components/SiteNav';
+import { RaceArt } from '@/components/RaceArt';
+import { usePlayer } from '@/components/RaceUI';
+import { formatMs } from '@/components/PlayControls';
+import { PlayerChat } from '@/components/PlayerChat';
 
-const PUZZLE_SIZES: PuzzleSize[] = ['2x2', '3x3', '4x4', '5x5'];
-const AVAILABLE_SIZES: PuzzleSize[] = ['3x3']; // Only 3x3 is available for now
+const waitSeconds = RANKED_HUMAN_WAIT_MS / 1000;
 
-interface Stats {
-  puzzleSize: PuzzleSize;
-  mmr: number;
-  league: LeagueTier;
-  gamesPlayed: number;
-  gamesWon: number;
-  bestTimeMs: number | null;
+function SearchClock({ started }: { started: number | null }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const interval = setInterval(() => setNow(Date.now()), 200);
+    return () => clearInterval(interval);
+  }, []);
+  const elapsed = started ? Math.max(0, now - started) : 0;
+  const remaining = Math.max(0, Math.ceil((RANKED_HUMAN_WAIT_MS - elapsed) / 1000));
+  return <div className="search-clock">
+    <div className="search-track"><div style={{width: Math.min(100, elapsed * 100 / RANKED_HUMAN_WAIT_MS) + '%'}} /></div>
+    <p className="digits">{!started ? 'Connecting to matchmaking…' : remaining
+      ? 'Checking for a ghost in ' + remaining + 's' : 'Checking for an opponent…'}</p>
+  </div>;
 }
 
-// Global chat room: everyone can read, WCA-verified accounts can send.
-function GlobalChat() {
-  const { joinChat, leaveChat, sendChat } = useSocket();
-  const { joined, canSend, messages } = useChatStore();
-  const { user } = useAuthStore();
-  const [draft, setDraft] = useState('');
-  const listRef = useRef<HTMLDivElement>(null);
+type Result = {
+  id: string; type: 'Live' | 'Ghost'; name: string; result: 'Win' | 'Loss' | 'Draw';
+  score: number; other: number; change: number | null; at: string; link: string;
+};
 
+function RecentRaces({ userId, profile, token }: { userId: string; profile: string; token: string }) {
+  const [live, setLive] = useState<Result[] | null>();
+  const [recorded, setRecorded] = useState<Result[] | null>();
   useEffect(() => {
-    joinChat();
-    return () => leaveChat();
-  }, [joinChat, leaveChat]);
+    let active = true;
+    usersApi.getUserMatches(userId).then(({ matches }) => {
+      if (!active) return;
+      setLive(matches.filter(m => m.status === 'completed' || m.status === 'forfeited').map(m => {
+        const first = m.player1.id === userId;
+        const before = first ? m.player1MmrBefore : m.player2MmrBefore;
+        const after = first ? m.player1MmrAfter : m.player2MmrAfter;
+        return { id: m.id, type: 'Live', name: first ? m.player2.username : m.player1.username,
+          result: !m.winnerId ? 'Draw' : m.winnerId === userId ? 'Win' : 'Loss',
+          score: first ? m.player1Score : m.player2Score, other: first ? m.player2Score : m.player1Score,
+          change: before == null || after == null ? null : after - before, at: m.endedAt || m.createdAt,
+          link: '/match/' + m.id + '/replay' };
+      }));
+    }).catch(() => { if (active) setLive(null); });
+    matchesApi.getGhostRaces(token).then(({ races }) => {
+      if (!active) return;
+      setRecorded(races.map(r => ({
+        id: r.id, type: 'Ghost', name: r.ghostUser.username, result: r.racerWon == null ? 'Draw' : r.racerWon ? 'Win' : 'Loss',
+        score: r.racerScore, other: r.ghostScore, change: r.racerMmrAfter - r.racerMmrBefore, at: r.createdAt,
+        link: '/profile/' + encodeURIComponent(r.ghostUser.username),
+      })));
+    }).catch(() => { if (active) setRecorded(null); });
+    return () => { active = false; };
+  }, [userId, token]);
 
-  // Keep the newest message in view.
-  useEffect(() => {
-    const el = listRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages]);
-
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const text = draft.trim();
-    if (!text) return;
-    sendChat(text);
-    setDraft('');
-  };
-
-  const fmtTime = (ts: number) =>
-    new Date(ts).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-
-  return (
-    <div className="card mt-8">
-      <div className="flex items-center justify-between mb-3">
-        <h3 className="text-xl font-semibold">Global Chat</h3>
-        <span className="text-xs text-gray-500">WCA-verified accounts can chat</span>
-      </div>
-
-      <div ref={listRef} className="h-64 overflow-y-auto space-y-1.5 pr-1 mb-3">
-        {!joined && <p className="text-gray-500 text-sm">Connecting…</p>}
-        {joined && messages.length === 0 && (
-          <p className="text-gray-500 text-sm">No messages yet — say hi!</p>
-        )}
-        {messages.map((m, i) => (
-          <div key={m.id || i} className="text-sm leading-snug">
-            <span className="text-gray-500 text-xs mr-2">{fmtTime(m.ts)}</span>
-            {m.country && <CountryFlag country={m.country} size="sm" />}
-            <Link
-              href={`/profile/${m.username}`}
-              className={`font-medium mx-1 hover:underline ${m.userId === user?.id ? 'text-blue-400' : 'text-gray-200'}`}
-            >
-              {m.username}
-            </Link>
-            <span className="text-gray-300 break-words">{m.text}</span>
-          </div>
-        ))}
-      </div>
-
-      {canSend ? (
-        <form onSubmit={submit} className="flex gap-2">
-          <input
-            type="text"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            maxLength={280}
-            placeholder="Message the community…"
-            className="input flex-1 text-sm"
-          />
-          <button type="submit" disabled={!draft.trim()} className="btn btn-primary px-4 disabled:opacity-50">
-            Send
-          </button>
-        </form>
-      ) : (
-        <div className="text-sm text-gray-400 border border-gray-700 rounded-lg px-3 py-2">
-          <Link href="/settings" className="text-blue-400 hover:underline">
-            Link your WCA account
-          </Link>{' '}
-          to chat with the community.
-        </div>
-      )}
+  const races = [...(live || []), ...(recorded || [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 4);
+  const loading = live === undefined || recorded === undefined;
+  const error = live === null || recorded === null;
+  return <section className="card recent">
+    <div className="spread">
+      <h2 className="row"><History size={20} /> Recent races</h2>
+      <Link href={profile} className="text-link">Profile <ArrowUpRight size={15} /></Link>
     </div>
-  );
+    {races.map(r => <Link href={r.link} key={r.id} className="recent-row">
+      <div className={'result-letter ' + (r.result === 'Win' ? 'success' : r.result === 'Loss' ? 'danger' : 'muted')}
+        aria-label={r.result}>{r.result[0]}</div>
+      <div className="truncate"><strong>{r.name}</strong><small>{r.type} · {new Date(r.at).toLocaleDateString(undefined, {month:'short', day:'numeric'})}</small></div>
+      <strong className="digits">{r.score} – {r.other}</strong>
+      <span className={'digits ' + (!r.change ? 'muted' : r.change < 0 ? 'danger' : 'success')}>
+        {r.change != null && (r.change > 0 ? '+' : '') + r.change + ' MMR'}</span>
+      <ChevronRight size={15} className="muted" />
+    </Link>)}
+    {!races.length && !error && <div className="no-history">
+      <Trophy size={28} />
+      <strong>{loading ? 'Loading your races…' : 'Your first race starts here'}</strong>
+      {!loading && <p>See your results and rating changes after you race.</p>}
+    </div>}
+    {error && <p className="status-note mt-4" role="status">Some race history is unavailable.</p>}
+  </section>;
 }
+
+function Rating({ data, profile }: { data: UserProfile | undefined | null; profile: string }) {
+  const stats = data?.stats.find(s => s.puzzleSize === '3x3');
+  return <section className="card play-rating">
+    <div className="spread">
+      <span className="overline muted">Your 3×3 rating</span>
+      <Link className="icon-btn" href={profile} aria-label="View my profile"><ArrowUpRight size={19} /></Link>
+    </div>
+    <div className="row">
+      <strong className="number">{stats?.mmr ?? data?.mmr ?? '—'}</strong>
+      {data && <LeagueBadge league={(stats?.league ?? data.league) as LeagueTier} size="sm" />}
+    </div>
+    <dl>
+      <div><dt>Races</dt><dd>{data ? stats?.gamesPlayed ?? 0 : '—'}</dd></div>
+      <div><dt>Win rate</dt><dd>{stats?.gamesPlayed ? Math.round(stats.gamesWon / stats.gamesPlayed * 100) + '%' : '—'}</dd></div>
+      <div><dt>Best solve</dt><dd>{stats?.bestTimeMs ? formatMs(stats.bestTimeMs) : '—'}</dd></div>
+    </dl>
+    {data === null ? <p className="status-note">Couldn’t load your stats.</p> :
+      <Link href="/leaderboard" className="text-link"><Trophy size={16} /> View leaderboard <ChevronRight size={14} /></Link>}
+  </section>;
+}
+
+const options = [
+  { href: '/challenge', Icon: Users, title: 'Play a friend', detail: 'Send a link or join by code' },
+  { href: '/zen', Icon: Timer, title: 'Practice', detail: 'Warm up without risking MMR' },
+  { href: '/solo', Icon: Ghost, title: 'Record a ghost', detail: 'Save five solves for others to race' },
+];
 
 export default function DashboardPage() {
+  const user = usePlayer();
+  const token = useAuthStore(s => s.accessToken);
+  const id = user?.id;
   const router = useRouter();
-  const { user, accessToken, logout, _hasHydrated } = useAuthStore();
-  const { phase, puzzleSize, setPuzzleSize, queuePosition, estimatedWait } = useGameStore();
   const { joinQueue, leaveQueue } = useSocket();
-  const [stats, setStats] = useState<Stats[]>([]);
-  const [selectedSize, setSelectedSize] = useState<PuzzleSize>('3x3');
-  const [ghostRaces, setGhostRaces] = useState<GhostRace[]>([]);
-  const [isAdmin, setIsAdmin] = useState(false);
+  const { phase, searchStarted, lobbyError, matchId, disconnected } = useGameStore();
+  const [data, setData] = useState<UserProfile | null>();
+  const mounted = useRef(false);
+  const searching = phase === 'queuing';
+  const ghost = phase === 'finding_ghost';
 
-  // Redirect if not logged in (wait for hydration first)
   useEffect(() => {
-    if (_hasHydrated && (!user || !accessToken)) {
-      router.push('/login');
+    if (!id || !token) return;
+    let active = true;
+    usersApi.getMe(token).then(result => {
+      if (!active || result.id !== id || useAuthStore.getState().user?.id !== id) return;
+      setData(result);
+      useAuthStore.getState().updateUser({ isAdmin: !!result.isAdmin, mmr: result.mmr, league: result.league as LeagueTier });
+    }).catch(() => { if (active) setData(null); });
+    return () => { active = false; };
+  }, [token, id]);
+
+  useEffect(() => {
+    if (!id) return;
+    mounted.current = true;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('play') === '1') {
+      window.history.replaceState(null, '', '/dashboard');
+      joinQueue('3x3');
     }
-  }, [user, accessToken, router, _hasHydrated]);
-
-  // Load user stats and ghost races
-  useEffect(() => {
-    if (!accessToken) return;
-
-    usersApi.getMe(accessToken).then((data) => {
-      setStats(data.stats as Stats[]);
-      setIsAdmin(!!data.isAdmin);
-    }).catch(() => {
-      // Leave stats empty on failure rather than throwing an unhandled rejection
-      setStats([]);
-    });
-
-    matchesApi.getGhostRaces(accessToken).then((data) => {
-      setGhostRaces(data.races);
-    }).catch(() => {
-      // Ghost races API might not be available
-      setGhostRaces([]);
-    });
-
-    // Hydrate the local cube-color theme from the server copy — but ONLY
-    // into factory-default local state (i.e. a fresh browser). Local custom
-    // colors were set by an explicit user action; a lagging or stale server
-    // copy must never overwrite them ("my colors reverted!"). The settings
-    // page is where the server copy is authoritative.
-    usersApi.getPreferences(accessToken).then((prefs) => {
-      const cubePrefs = useCubePrefs.getState();
-      const isFactory = JSON.stringify(cubePrefs.colors) === JSON.stringify(DEFAULT_CUBE_COLORS);
-      if (prefs.cubeColors && !cubePrefs.modified && isFactory) {
-        cubePrefs.setColors(prefs.cubeColors);
-      }
-      if (prefs.cubeLogo !== undefined && !cubePrefs.modified && cubePrefs.logo === null) {
-        cubePrefs.setLogo(prefs.cubeLogo);
-      }
-      if (typeof prefs.animationSpeed === 'number' && !cubePrefs.modified && cubePrefs.speed === 3) {
-        cubePrefs.setSpeed(prefs.animationSpeed);
-      }
-    }).catch(() => {});
-  }, [accessToken]);
-
-  const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const clearFallback = () => {
-    if (fallbackTimerRef.current) {
-      clearTimeout(fallbackTimerRef.current);
-      fallbackTimerRef.current = null;
-    }
-  };
-
-  // Redirect to the live match when a human is found.
-  useEffect(() => {
-    if (phase === 'matched') {
-      clearFallback();
-      router.push('/match');
-    }
-  }, [phase, router]);
-
-  // Clear the fallback timer on unmount.
-  useEffect(() => () => clearFallback(), []);
-
-  // The socket now survives navigation, so leaving the dashboard no longer
-  // implicitly leaves the queue via a disconnect — do it explicitly. (Leaving
-  // because a match was found is fine: phase is 'matched' by then.)
-  useEffect(() => {
     return () => {
-      if (useGameStore.getState().phase === 'queuing') {
-        leaveQueue();
-      }
+      mounted.current = false;
+      queueMicrotask(() => { if (!mounted.current) leaveQueue(); });
     };
-  }, [leaveQueue]);
+  }, [id, joinQueue, leaveQueue]);
 
-  // One "Find Race", fully automatic: try a live human first, then an unseen
-  // ghost, then recording your own average — the later pages chain the
-  // fallbacks without any further input.
-  const handleFindRace = () => {
-    if (phase === 'queuing') {
-      clearFallback();
-      leaveQueue();
-      return;
+  useEffect(() => {
+    if (matchId && phase !== 'match_complete') router.replace('/match');
+    if (ghost) {
+      useGameStore.getState().reset();
+      router.replace('/solo/race?auto=1');
     }
-    setPuzzleSize(selectedSize);
-    joinQueue(selectedSize);
-    clearFallback();
-    const scheduleFallback = (ms: number) => {
-      fallbackTimerRef.current = setTimeout(() => {
-        // A matchmaking tick in this window can create a live PvP match. Re-read
-        // the store right before navigating: only fall back to a ghost race if
-        // we're STILL queuing with no match — otherwise we'd leave the user in a
-        // live match AND a ghost race (a silent forfeit). Let the match proceed.
-        const g = useGameStore.getState();
-        if (g.phase === 'queuing' && !g.matchId) {
-          leaveQueue();
-          router.push(`/solo/race?auto=1&size=${selectedSize}`);
-        }
-      }, ms);
-    };
-    // If nobody else is queued there's no point holding the full human wait —
-    // give a short grace for someone to arrive, then move on to a ghost.
-    scheduleFallback(RANKED_HUMAN_WAIT_MS);
-    setTimeout(() => {
-      const g = useGameStore.getState();
-      if (g.phase === 'queuing' && g.queuePosition <= 1) {
-        clearFallback();
-        scheduleFallback(0);
-      }
-    }, 4000);
-  };
+  }, [matchId, phase, ghost, router]);
 
-  const handleLogout = () => {
-    logout();
-    router.push('/');
-  };
-
-  if (!user) return null;
-
-  const currentStats = stats.find((s) => s.puzzleSize === selectedSize);
-
-  return (
-    <div className="min-h-screen p-8">
-      <div className="max-w-6xl mx-auto">
-        {/* Header */}
-        <header className="flex justify-between items-center mb-8">
-          <Link href="/" className="text-2xl font-bold">
-            <span className="text-blue-500">Plus</span>
-            <span className="text-yellow-500">2</span>
-          </Link>
-
-          <div className="flex items-center gap-4">
-            <Link href={`/profile/${user.username}`} className="text-gray-400 hover:text-white">
-              Profile
-            </Link>
-            <Link href="/leaderboard" className="text-gray-400 hover:text-white">
-              Leaderboard
-            </Link>
-            {isAdmin && (
-              <Link href="/admin/reports" className="text-yellow-500 hover:text-yellow-400">
-                Reports
-              </Link>
-            )}
-            <Link href="/settings" className="text-gray-400 hover:text-white">
-              Settings
-            </Link>
-            <button onClick={handleLogout} className="text-gray-400 hover:text-white">
-              Logout
-            </button>
-          </div>
-        </header>
-
-        {/* User Info */}
-        <div className="card mb-8">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-4">
-              <div className="w-16 h-16 rounded-full bg-gray-700 flex items-center justify-center text-2xl font-bold">
-                {user.username[0].toUpperCase()}
-              </div>
-              <div>
-                <h2 className="text-2xl font-bold">{user.username}</h2>
-                <div className="flex items-center gap-2 mt-1">
-                  <LeagueBadge league={user.league} />
-                  <span className="text-gray-400">{user.mmr} MMR</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Queue Section */}
-        <div className="grid md:grid-cols-2 gap-8">
-          {/* Puzzle Selection */}
-          <div className="card">
-            <h3 className="text-xl font-semibold mb-4">Select Puzzle</h3>
-
-            <div className="grid grid-cols-2 gap-3 mb-6">
-              {PUZZLE_SIZES.map((size) => {
-                const isAvailable = AVAILABLE_SIZES.includes(size);
-                return (
-                  <button
-                    key={size}
-                    onClick={() => isAvailable && setSelectedSize(size)}
-                    disabled={phase === 'queuing' || !isAvailable}
-                    className={`p-4 rounded-lg border-2 transition-all ${
-                      selectedSize === size && isAvailable
-                        ? 'border-blue-500 bg-blue-500/20'
-                        : isAvailable
-                        ? 'border-gray-700 hover:border-gray-600'
-                        : 'border-gray-800 opacity-50 cursor-not-allowed'
-                    } ${phase === 'queuing' ? 'opacity-50 cursor-not-allowed' : ''}`}
-                  >
-                    <div className="text-2xl font-bold">{size}</div>
-                    <div className="text-sm text-gray-400">
-                      {isAvailable
-                        ? `${stats.find((s) => s.puzzleSize === size)?.gamesPlayed || 0} games`
-                        : 'Coming Soon'}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex gap-3">
-              <button
-                onClick={handleFindRace}
-                className={`flex-1 py-4 rounded-lg font-bold text-lg transition-all ${
-                  phase === 'queuing'
-                    ? 'bg-red-600 hover:bg-red-700'
-                    : 'bg-green-600 hover:bg-green-700'
-                }`}
-              >
-                {phase === 'queuing' ? (
-                  <span className="flex items-center justify-center gap-2">
-                    <span className="animate-spin">&#9696;</span>
-                    Finding opponent... (Cancel)
-                  </span>
-                ) : (
-                  'Find Race'
-                )}
-              </button>
-
-              <Link
-                href="/challenge"
-                className="flex-1 py-4 rounded-lg font-bold text-lg text-center bg-purple-600 hover:bg-purple-700 transition-all"
-              >
-                Challenge
-              </Link>
-            </div>
-
-            {/* Ghost creation is folded into racing now: every race you play
-                automatically records a ghost for others. The dedicated Ghost
-                Mode pages still exist (linked from profiles) but aren't a
-                primary destination anymore. */}
-            <div className="flex gap-3 mt-3">
-              <Link
-                href="/zen"
-                className="flex-1 py-3 rounded-lg font-medium text-center bg-gray-700 hover:bg-gray-600 transition-all"
-              >
-                Zen Mode
-              </Link>
-            </div>
-          </div>
-
-          {/* Stats for Selected Puzzle */}
-          <div className="card">
-            <h3 className="text-xl font-semibold mb-4">{selectedSize} Stats</h3>
-
-            {currentStats ? (
-              <div className="space-y-4">
-                <div className="flex justify-between">
-                  <span className="text-gray-400">Rating</span>
-                  <span className="font-bold">{currentStats.mmr} MMR</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-400">League</span>
-                  <LeagueBadge league={currentStats.league} size="sm" />
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-400">Games Played</span>
-                  <span>{currentStats.gamesPlayed}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-400">Win Rate</span>
-                  <span>
-                    {currentStats.gamesPlayed > 0
-                      ? ((currentStats.gamesWon / currentStats.gamesPlayed) * 100).toFixed(1)
-                      : 0}%
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-gray-400">Best Time</span>
-                  <span className="font-mono">
-                    {currentStats.bestTimeMs
-                      ? `${(currentStats.bestTimeMs / 1000).toFixed(2)}s`
-                      : '-'}
-                  </span>
-                </div>
-              </div>
-            ) : (
-              <p className="text-gray-400">No games played yet</p>
-            )}
-          </div>
-        </div>
-
-        {/* Recent Matches */}
-        <div className="card mt-8">
-          <h3 className="text-xl font-semibold mb-4">Recent Matches</h3>
-          {ghostRaces.length > 0 ? (
-            <div className="space-y-3">
-              {ghostRaces.slice(0, 5).map((race) => {
-                const mmrChange = race.racerMmrAfter - race.racerMmrBefore;
-                return (
-                  <div
-                    key={race.id}
-                    className={`p-3 rounded-lg border ${
-                      race.racerWon
-                        ? 'border-green-500/30 bg-green-500/10'
-                        : 'border-red-500/30 bg-red-500/10'
-                    }`}
-                  >
-                    <div className="flex justify-between items-center">
-                      <div className="flex items-center gap-3">
-                        <span className="text-xs px-2 py-0.5 rounded bg-orange-600/30 text-orange-400">
-                          Ghost
-                        </span>
-                        <span className="text-sm text-gray-400">{race.puzzleSize}</span>
-                        <span className="font-medium">
-                          vs {race.ghostUser.username}
-                          {race.isOldGhost && (
-                            <span className="text-xs text-gray-500 ml-1">(old ghost)</span>
-                          )}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-4">
-                        <span className="font-mono">
-                          {race.racerScore} - {race.ghostScore}
-                        </span>
-                        <span
-                          className={`font-mono text-sm ${
-                            mmrChange >= 0 ? 'text-green-400' : 'text-red-400'
-                          }`}
-                        >
-                          {mmrChange >= 0 ? '+' : ''}{mmrChange} MMR
-                        </span>
-                        <span className="text-sm text-gray-500">
-                          {new Date(race.createdAt).toLocaleDateString()}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="text-gray-400">No matches yet. Play some ghost races to see them here!</p>
-          )}
-        </div>
-
-        {/* Global Chat */}
-        <GlobalChat />
+  if (!user || !token) return null;
+  const profile = '/profile/' + encodeURIComponent(user.username);
+  return <>
+    <SiteNav />
+    <main className="wrap page play-page">
+      <div className="page-heading">
+        <h1>Play</h1>
+        <Link href="/zen?lesson=1" className="text-link"><Box size={17} /> Learn the controls <ChevronRight size={14} /></Link>
       </div>
-    </div>
-  );
+      <div className="play-grid">
+        <section className="card race-feature">
+          <RaceArt />
+          <div className="race-copy">
+            <span className="overline row accent"><CircleDot size={15} /> 3×3 · Ranked</span>
+            <h2 aria-live="polite">{searching ? 'Finding a race…' : ghost ? 'Finding a ghost…' : <>Race <span className="whitespace-nowrap">head-to-head</span></>}</h2>
+            {searching || ghost ? <>
+              <SearchClock started={searchStarted} />
+              <button className="btn btn-secondary btn-lg" onClick={leaveQueue} disabled={ghost}>
+                <X size={18} /> Cancel search
+              </button>
+              <small>{disconnected ? 'Reconnecting…' : 'We’ll start as soon as there’s a match.'}</small>
+            </> : <>
+              <p>Same scramble. Fastest solve wins the round.<br />First to {WINS_NEEDED} wins the live race.</p>
+              <button className="btn btn-primary btn-lg" onClick={() => joinQueue('3x3')} disabled={!!matchId && phase !== 'match_complete'}>
+                {matchId && phase !== 'match_complete' ? <LoaderCircle className="animate-spin" size={17} /> : <Play size={17} fill="currentColor" />} Find a race
+              </button>
+              <small>After {waitSeconds}s we’ll look for a ghost. Beat its time on more scrambles to win.</small>
+            </>}
+          </div>
+        </section>
+        <Rating data={data?.id === id ? data : data === null ? null : undefined} profile={profile} />
+      </div>
+      {lobbyError && <div className="play-error row" role="alert">{lobbyError}
+        {lobbyError.includes('active game') && <Link href="/match" className="text-link">Rejoin <Radio size={16} /></Link>}
+      </div>}
+      <div className="play-options">
+        {options.map(({ href, Icon, title, detail }) => <Link className="card" key={href} href={href}>
+          <span className="option-symbol"><Icon /></span>
+          <div><h3>{title}</h3><p>{detail}</p></div><ChevronRight className="muted" size={18} />
+        </Link>)}
+      </div>
+      <div className="play-social">
+        <RecentRaces key={id} userId={user.id} token={token} profile={profile} />
+        <PlayerChat />
+      </div>
+    </main>
+  </>;
 }
+

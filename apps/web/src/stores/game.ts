@@ -6,6 +6,7 @@ import type { PuzzleSize, LeagueTier } from '@plus2/shared';
 type GamePhase =
   | 'idle'
   | 'queuing'
+  | 'finding_ghost'
   | 'matched'
   | 'inspecting'
   | 'solving'
@@ -43,6 +44,14 @@ interface GameState {
   // Queue state
   phase: GamePhase;
   puzzleSize: PuzzleSize;
+  searchId: string | null;
+  searchStarted: number | null;
+  lobbyError: string | null;
+  rematch: 'available' | 'waiting' | 'invited' | 'closed';
+  forfeited: boolean;
+  disconnected: boolean;
+  opponentAway: boolean;
+  unavailable: boolean;
   queuePosition: number;
   estimatedWait: number;
 
@@ -50,6 +59,7 @@ interface GameState {
   matchId: string | null;
   opponent: Opponent | null;
   currentRound: number;
+  roundRevision: number;
   myScore: number;
   opponentScore: number;
 
@@ -130,11 +140,20 @@ const REPLAY_BUFFER_MS = 80;
 const initialState = {
   phase: 'idle' as GamePhase,
   puzzleSize: '3x3' as PuzzleSize,
+  searchId: null as string | null,
+  searchStarted: null as number | null,
+  lobbyError: null as string | null,
+  rematch: 'available' as GameState['rematch'],
+  forfeited: false,
+  disconnected: false,
+  opponentAway: false,
+  unavailable: false,
   queuePosition: 0,
   estimatedWait: 0,
   matchId: null,
   opponent: null,
   currentRound: 0,
+  roundRevision: 0,
   myScore: 0,
   opponentScore: 0,
   scramble: '',
@@ -228,6 +247,9 @@ export const useGameStore = create<GameState>((set, get) => {
   startMatch: (matchId, opponent, scores) =>
     set({
       phase: 'matched',
+      searchId: null, searchStarted: null, lobbyError: null, rematch: 'available',
+      forfeited: false, disconnected: false, opponentAway: false, unavailable: false,
+      roundWinner: null, matchWinner: null,
       matchId,
       opponent,
       currentRound: 0,
@@ -240,6 +262,7 @@ export const useGameStore = create<GameState>((set, get) => {
   startRound: (currentRound, scramble, inspectionStartsAt, solveId, inspectionStartServerMs, inspectionEndServerMs) =>
     set({
       phase: 'inspecting',
+      roundRevision: get().roundRevision + 1,
       currentRound,
       scramble,
       inspectionStartsAt,
