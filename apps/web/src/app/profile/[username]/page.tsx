@@ -49,7 +49,9 @@ interface GhostRaceHistoryItem {
   opponent: { id: string; username: string };
   myScore: number;
   opponentScore: number;
-  won: boolean;
+  won: boolean | null;
+  outcome?: 'win' | 'draw' | 'loss';
+  abandoned?: boolean;
   mmrBefore: number | null;
   mmrAfter: number | null;
   isOldGhost: boolean;
@@ -716,6 +718,7 @@ export default function ProfilePage() {
               {historyItems.map((item) => {
                 if (item.type === 'ghost') {
                   // Ghost race
+                  const draw = !item.abandoned && (item.outcome === 'draw' || item.myScore === item.opponentScore);
                   const mmrDelta = item.mmrBefore !== null && item.mmrAfter !== null
                     ? item.mmrAfter - item.mmrBefore
                     : null;
@@ -723,12 +726,12 @@ export default function ProfilePage() {
                     <div
                       key={item.id}
                       className={`flex items-center justify-between p-3 rounded-lg ${
-                        item.won ? 'bg-green-900/20 border border-green-800/30' : 'bg-red-900/20 border border-red-800/30'
+                        draw ? 'bg-gray-800/60' : item.won ? 'bg-green-900/20 border border-green-800/30' : 'bg-red-900/20 border border-red-800/30'
                       }`}
                     >
                       <div className="flex items-center gap-3">
-                        <span className={`font-bold ${item.won ? 'text-green-500' : 'text-red-500'}`}>
-                          {item.won ? 'W' : 'L'}
+                        <span className={`font-bold ${draw ? 'text-gray-300' : item.won ? 'text-green-500' : 'text-red-500'}`}>
+                          {draw ? 'Draw' : item.won ? 'W' : 'L'}{item.abandoned && ' · Forfeit'}
                         </span>
                         <span className={`text-xs px-1.5 py-0.5 rounded ${
                           item.role === 'racer'

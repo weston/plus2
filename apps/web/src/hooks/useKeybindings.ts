@@ -63,7 +63,8 @@ export function useKeybindings({ enabled, onMove }: UseKeybindingsOptions) {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Ignore browser/OS shortcuts (Cmd+R, Ctrl+C, Alt+…): don't fire a cube
       // move and don't preventDefault the shortcut.
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented || document.querySelector('dialog[open]')) return;
+      if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target instanceof HTMLSelectElement)) return;
 
       // Ignore if typing in an input
       if (

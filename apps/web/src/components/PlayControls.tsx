@@ -159,7 +159,7 @@ export function SolveBoard({ size, scramble, inspectionAt, serverStart, onClockS
   };
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (event.code !== 'Space' || event.repeat || event.ctrlKey || event.metaKey || event.altKey ||
+      if (event.code !== 'Space' || document.querySelector('dialog[open]') || event.repeat || event.ctrlKey || event.metaKey || event.altKey ||
           (event.target instanceof HTMLElement && event.target.closest('input, textarea, select, [contenteditable="true"]'))) return;
       if (event.target instanceof HTMLButtonElement && event.target.matches(':focus-visible')) return;
       event.preventDefault();

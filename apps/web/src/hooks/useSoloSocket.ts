@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useCallback, useState } from 'react';
+import { watchRecording, type RecordingConnection } from './recordingConnection';
 import { io, Socket } from 'socket.io-client';
 import { useAuthStore } from '@/stores/auth';
 import type { PuzzleSize } from '@plus2/shared';
@@ -21,7 +22,7 @@ export interface SolveResult {
   moveCount: number;
 }
 
-export interface SoloState {
+export interface SoloState extends RecordingConnection {
   phase: SoloPhase;
   sessionId: string | null;
   puzzleSize: PuzzleSize;
@@ -33,9 +34,6 @@ export interface SoloState {
   lastSolveTime: number | null;
   solves: SolveResult[];
   averageTime: number | null;
-  // True while the socket is dropped mid-session so the page can show a
-  // "reconnecting" state instead of hanging on 'solving' forever.
-  connectionLost: boolean;
 }
 
 const initialState: SoloState = {
@@ -50,6 +48,8 @@ const initialState: SoloState = {
   lastSolveTime: null,
   solves: [],
   averageTime: null,
+  error: null,
+  connected: false,
   connectionLost: false,
 };
 
@@ -58,13 +58,15 @@ export function useSoloSocket() {
   // Key the connect effect on whether we're authed at all — NOT on the token
   // string. A mid-session token refresh keeps us authed, so the live socket
   // must survive it; tearing it down would make the server record an abandon.
-  const isAuthed = useAuthStore((s) => !!s.accessToken);
+  const accountId = useAuthStore((s) => s.accessToken ? s.user?.id : null);
 
   const [state, setState] = useState<SoloState>(initialState);
 
-  // Connect socket
+  const current = useRef(state);
+  current.current = state;
   useEffect(() => {
-    if (!isAuthed) return;
+    if (!accountId) return;
+    setState(initialState);
 
     const socket = io(`${SOCKET_URL}/game`, {
       // Read the current token on every (re)connect so a refresh mid-session
@@ -75,25 +77,10 @@ export function useSoloSocket() {
 
     socketRef.current = socket;
 
-    socket.on('connect', () => {
-      // Back online — let the page drop any "reconnecting" UI.
-      setState((prev) => (prev.connectionLost ? { ...prev, connectionLost: false } : prev));
-    });
+    const disconnect = watchRecording(socket, 'solo', () => ({
+      id: current.current.sessionId, round: current.current.currentRound, phase: current.current.phase,
+    }), changes => setState(prev => ({ ...prev, ...changes })));
 
-    socket.on('disconnect', (reason) => {
-      // Our own teardown (unmount / manual disconnect) — nothing to surface.
-      if (reason === 'io client disconnect') return;
-      // Surface a recoverable dropped-session state; socket.io auto-reconnects
-      // transient blips, and a server-initiated close is kicked below.
-      setState((prev) => (prev.connectionLost ? prev : { ...prev, connectionLost: true }));
-      if (reason === 'io server disconnect') socket.connect();
-    });
-
-    socket.on('error', (data: { code: string; message: string }) => {
-      console.error('Solo socket error:', data);
-    });
-
-    // Solo recording events
     socket.on('solo_started', (data: {
       sessionId: string;
       puzzleSize: PuzzleSize;
@@ -111,6 +98,7 @@ export function useSoloSocket() {
     });
 
     socket.on('solo_round_start', (data: {
+      inspectionStartsAt: number;
       round: number;
       totalRounds: number;
       scramble: string;
@@ -122,23 +110,23 @@ export function useSoloSocket() {
         currentRound: data.round,
         totalRounds: data.totalRounds,
         scramble: data.scramble,
-        inspectionStartsAt: Date.now(),
+        inspectionStartsAt: Math.abs(data.inspectionStartsAt - Date.now()) < 2000 ? data.inspectionStartsAt : Date.now(),
         solveStartsAt: 0,
         lastSolveTime: null,
       }));
     });
 
-    socket.on('solo_inspection_end', () => {
+    socket.on('solo_inspection_end', (data: { round?: number; solveStartsAt: number }) => {
       // Use local client time for timer display (server calculates final time).
       // Only valid while inspecting — a stray/orphaned inspection_end (e.g.
       // from a round completed early) must not flip a results screen or the
       // next round into "solving" with a phantom running timer.
       setState((prev) => {
-        if (prev.phase !== 'inspecting') return prev;
+        if (prev.phase !== 'inspecting' || (data.round != null && data.round !== prev.currentRound)) return prev;
         return {
           ...prev,
           phase: 'solving',
-          solveStartsAt: Date.now(),
+          solveStartsAt: Math.abs(data.solveStartsAt - Date.now()) < 30000 ? data.solveStartsAt : Date.now(),
         };
       });
     });
@@ -153,6 +141,7 @@ export function useSoloSocket() {
         ...prev,
         phase: 'round_complete',
         lastSolveTime: data.timeMs,
+        solves: [...prev.solves.filter(s => s.round !== data.round), {round: data.round, timeMs: data.timeMs, moveCount: 0}],
       }));
     });
 
@@ -171,46 +160,60 @@ export function useSoloSocket() {
     });
 
     socket.on('solo_abandoned', () => {
-      setState(initialState);
+      setState({ ...initialState, connected: socket.connected });
     });
 
     return () => {
-      socket.disconnect();
+      disconnect();
       socketRef.current = null;
     };
-  }, [isAuthed]);
+  }, [accountId]);
 
-  // Actions
+  useEffect(() => {
+    if (state.phase !== 'starting' || state.error || state.connectionLost) return;
+    const timer = setTimeout(() => {
+      setState(prev => ({ ...prev, error: 'Setup took too long. Try again or return to Play.' }));
+    }, 12000);
+    return () => clearTimeout(timer);
+  }, [state.phase, state.error, state.connectionLost]);
+
   const startSolo = useCallback((size: PuzzleSize) => {
-    if (socketRef.current) {
-      socketRef.current.emit('solo_start', { puzzleSize: size });
+    if (!socketRef.current?.connected) {
+      socketRef.current?.connect();
+      return;
     }
+    setState({ ...initialState, connected: true, phase: 'starting', puzzleSize: size });
+    socketRef.current.emit('solo_start', { puzzleSize: size, identifiedRounds: true });
   }, []);
 
-  // Moves are now collected locally and sent with complete
-  // This avoids race conditions and reduces network traffic
-  const sendComplete = useCallback((moves: Array<{ seq: number; move: string; tMs: number }>, isDnf: boolean = false, timeMs?: number) => {
-    if (socketRef.current) {
-      // Sort by timestamp to ensure correct order, then send all at once
-      const sortedMoves = [...moves].sort((a, b) => a.tMs - b.tMs);
-      socketRef.current.emit('solo_complete', { moves: sortedMoves, isDnf, timeMs });
-    }
+  const startClock = useCallback(() => {
+    const { sessionId, currentRound: round } = current.current;
+    if (socketRef.current?.connected) socketRef.current.emit('solo_clock_start', { sessionId, round });
+  }, []);
+
+  const sendComplete = useCallback((moves: Array<{ seq: number; move: string; tMs: number }>, isDnf = false, timeMs?: number) => {
+    const { sessionId, currentRound: round } = current.current;
+    if (socketRef.current?.connected) socketRef.current.emit('solo_complete', { sessionId, round, moves, isDnf, timeMs });
+  }, []);
+
+  const nextSolve = useCallback(() => {
+    const { sessionId, currentRound: round } = current.current;
+    if (socketRef.current?.connected) socketRef.current.emit('solo_next', { sessionId, round });
   }, []);
 
   const abandonSolo = useCallback(() => {
-    if (socketRef.current) {
-      socketRef.current.emit('solo_abandon', {});
-      setState(initialState);
-    }
+    if (socketRef.current?.connected) socketRef.current.emit('solo_abandon', {});
   }, []);
 
   const reset = useCallback(() => {
-    setState(initialState);
+    setState({ ...initialState, connected: !!socketRef.current?.connected });
   }, []);
 
   return {
     ...state,
     startSolo,
+    startClock,
+    nextSolve,
     sendComplete,
     abandonSolo,
     reset,

@@ -269,7 +269,9 @@ export const usersApi = {
         opponent: { id: string; username: string };
         myScore: number;
         opponentScore: number;
-        won: boolean;
+        won: boolean | null;
+        outcome?: 'win' | 'draw' | 'loss';
+        abandoned?: boolean;
         mmrBefore: number | null;
         mmrAfter: number | null;
         isOldGhost: boolean;
@@ -447,7 +449,9 @@ export interface GhostRace {
   ghostUser: { id: string; username: string };
   racerScore: number;
   ghostScore: number;
-  racerWon: boolean;
+  racerWon: boolean | null;
+  outcome?: 'win' | 'draw' | 'loss';
+  abandoned?: boolean;
   racerMmrBefore: number;
   racerMmrAfter: number;
   ghostMmrAtRecording: number;

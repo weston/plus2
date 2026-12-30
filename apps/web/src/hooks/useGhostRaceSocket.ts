@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useCallback, useState } from 'react';
+import { watchRecording, type RecordingConnection } from './recordingConnection';
 import { io, Socket } from 'socket.io-client';
 import { refreshGlobalRating } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
@@ -16,7 +17,7 @@ type GhostRacePhase =
   | 'round_complete'
   | 'race_complete';
 
-export interface GhostRaceState {
+export interface GhostRaceState extends RecordingConnection {
   phase: GhostRacePhase;
   raceId: string | null;
   puzzleSize: PuzzleSize;
@@ -52,13 +53,12 @@ export interface GhostRaceState {
   mmrDelta: number;
   newMmr: number;
   newLeague: LeagueTier | null;
-  error: string | null;
+  outcome: 'win' | 'draw' | 'loss' | null;
+  abandoned: boolean;
+  saveFailed: boolean;
   // No unseen ghosts near the player's rating: the ranked hierarchy says
   // record your own ao5 instead (the page routes there).
   noGhosts: boolean;
-  // True while the socket is dropped mid-race so the page can show a
-  // "reconnecting" state instead of hanging on 'solving' forever.
-  connectionLost: boolean;
 }
 
 const initialState: GhostRaceState = {
@@ -91,11 +91,15 @@ const initialState: GhostRaceState = {
   userWins: 0,
   ghostWins: 0,
   userWon: null,
+  outcome: null,
+  abandoned: false,
+  saveFailed: false,
   mmrDelta: 0,
   newMmr: 0,
   newLeague: null,
   error: null,
   noGhosts: false,
+  connected: false,
   connectionLost: false,
 };
 
@@ -105,13 +109,15 @@ export function useGhostRaceSocket() {
   // string. A mid-session token refresh keeps us authed, so the live socket
   // must survive it; tearing it down would make the server record an abandon
   // (a ranked ghost-race loss).
-  const isAuthed = useAuthStore((s) => !!s.accessToken);
+  const accountId = useAuthStore((s) => s.accessToken ? s.user?.id : null);
 
   const [state, setState] = useState<GhostRaceState>(initialState);
 
-  // Connect socket
+  const current = useRef(state);
+  current.current = state;
   useEffect(() => {
-    if (!isAuthed) return;
+    if (!accountId) return;
+    setState(initialState);
 
     const socket = io(`${SOCKET_URL}/game`, {
       // Read the current token on every (re)connect so a refresh mid-session
@@ -122,26 +128,14 @@ export function useGhostRaceSocket() {
 
     socketRef.current = socket;
 
-    socket.on('connect', () => {
-      // Back online — let the page drop any "reconnecting" UI.
-      setState((prev) => (prev.connectionLost ? { ...prev, connectionLost: false } : prev));
+    const disconnect = watchRecording(socket, 'race', () => ({
+      id: current.current.raceId, round: current.current.currentRound, phase: current.current.phase,
+    }), changes => setState(prev => ({ ...prev, ...changes })));
+
+    socket.on('error', (data: { code: string }) => {
+      if (data.code === 'RESULT_PENDING') setState(prev => ({ ...prev, saveFailed: true }));
     });
 
-    socket.on('disconnect', (reason) => {
-      // Our own teardown (unmount / manual disconnect) — nothing to surface.
-      if (reason === 'io client disconnect') return;
-      // Surface a recoverable dropped-session state; socket.io auto-reconnects
-      // transient blips, and a server-initiated close is kicked below.
-      setState((prev) => (prev.connectionLost ? prev : { ...prev, connectionLost: true }));
-      if (reason === 'io server disconnect') socket.connect();
-    });
-
-    socket.on('error', (data: { code: string; message: string }) => {
-      console.error('Ghost race socket error:', data);
-      setState((prev) => ({ ...prev, error: data.message }));
-    });
-
-    // Ghost race events
     socket.on('ghost_race_started', (data: {
       raceId: string;
       puzzleSize: PuzzleSize;
@@ -180,6 +174,7 @@ export function useGhostRaceSocket() {
     });
 
     socket.on('ghost_race_round_start', (data: {
+      inspectionStartsAt: number;
       round: number;
       totalRounds: number;
       scramble: string;
@@ -195,7 +190,7 @@ export function useGhostRaceSocket() {
         currentRound: data.round,
         totalRounds: data.totalRounds,
         scramble: data.scramble,
-        inspectionStartsAt: Date.now(),
+        inspectionStartsAt: Math.abs(data.inspectionStartsAt - Date.now()) < 2000 ? data.inspectionStartsAt : Date.now(),
         solveStartsAt: 0,
         ghostMoves: data.ghostMoves || [],
         ghostTime: data.ghostTime,
@@ -207,17 +202,17 @@ export function useGhostRaceSocket() {
       }));
     });
 
-    socket.on('ghost_race_inspection_end', () => {
+    socket.on('ghost_race_inspection_end', (data: { round?: number; solveStartsAt: number }) => {
       // Use local client time for timer display (server calculates final time).
       // Only valid while inspecting — a stray/orphaned inspection_end (e.g.
       // from a round completed early) must not flip a results screen or the
       // next round into "solving" with a phantom running timer.
       setState((prev) => {
-        if (prev.phase !== 'inspecting') return prev;
+        if (prev.phase !== 'inspecting' || (data.round != null && data.round !== prev.currentRound)) return prev;
         return {
           ...prev,
           phase: 'solving',
-          solveStartsAt: Date.now(),
+          solveStartsAt: Math.abs(data.solveStartsAt - Date.now()) < 30000 ? data.solveStartsAt : Date.now(),
         };
       });
     });
@@ -235,7 +230,7 @@ export function useGhostRaceSocket() {
         phase: 'round_complete',
         lastUserTime: data.userTime,
         lastGhostTime: data.ghostTime,
-        lastUserWonRound: data.userWonRound,
+        lastUserWonRound: data.userTime === data.ghostTime ? null : data.userWonRound,
         userWins: prev.userWins + (data.userWonRound ? 1 : 0),
         // The ghost only scores on a genuine loss for the user. On a tie
         // (userTime === ghostTime) the server gives NEITHER side a point, so
@@ -252,6 +247,7 @@ export function useGhostRaceSocket() {
       userWins: number;
       ghostWins: number;
       userWon: boolean;
+      outcome?: 'win' | 'draw' | 'loss';
       mmrDelta: number;
       newMmr: number;
       newLeague: LeagueTier;
@@ -265,6 +261,10 @@ export function useGhostRaceSocket() {
         userWins: data.userWins,
         ghostWins: data.ghostWins,
         userWon: data.userWon,
+        outcome: data.outcome ?? (data.abandoned ? 'loss' : data.userWins === data.ghostWins ? 'draw' : data.userWon ? 'win' : 'loss'),
+        abandoned: !!data.abandoned,
+        error: null,
+        saveFailed: false,
         mmrDelta: data.mmrDelta,
         newMmr: data.newMmr,
         newLeague: data.newLeague,
@@ -285,59 +285,63 @@ export function useGhostRaceSocket() {
 
     // Legacy handler - server now sends ghost_race_end with abandoned: true instead
     socket.on('ghost_race_abandoned', () => {
-      setState(initialState);
+      setState({ ...initialState, connected: socket.connected });
     });
 
     return () => {
-      socket.disconnect();
+      disconnect();
       socketRef.current = null;
     };
-  }, [isAuthed]);
+  }, [accountId]);
 
-  // Actions
+  useEffect(() => {
+    if (state.phase !== 'starting' || state.error || state.connectionLost) return;
+    const timer = setTimeout(() => {
+      setState(prev => ({ ...prev, error: 'Setup took too long. Try again or return to Play.' }));
+    }, 12000);
+    return () => clearTimeout(timer);
+  }, [state.phase, state.error, state.connectionLost]);
+
   const startRace = useCallback((size: PuzzleSize, opponentId?: string) => {
-    if (socketRef.current) {
-      setState((prev) => ({ ...prev, error: null, noGhosts: false }));
-      socketRef.current.emit('ghost_race_start', { puzzleSize: size, opponentId });
+    if (!socketRef.current?.connected) {
+      socketRef.current?.connect();
+      return;
     }
+    setState({ ...initialState, connected: true, phase: 'starting', puzzleSize: size });
+    socketRef.current.emit('ghost_race_start', { puzzleSize: size, opponentId, identifiedRounds: true });
   }, []);
 
   const sendMove = useCallback((seq: number, move: string) => {
-    if (socketRef.current) {
-      socketRef.current.emit('ghost_race_move', {
-        seq,
-        move,
-        clientTs: Date.now(),
-      });
-    }
+    const { raceId, currentRound: round } = current.current;
+    if (socketRef.current?.connected) socketRef.current.emit('ghost_race_move', { seq, move, clientTs: Date.now(), raceId, round });
   }, []);
 
   const sendComplete = useCallback((isDnf: boolean, solvedMoveCount?: number) => {
-    if (socketRef.current) {
-      socketRef.current.emit('ghost_race_complete', { isDnf, solvedMoveCount });
-    }
+    const { raceId, currentRound: round } = current.current;
+    if (socketRef.current?.connected) socketRef.current.emit('ghost_race_complete', { raceId, round, isDnf, solvedMoveCount });
   }, []);
 
   const abandonRace = useCallback(() => {
-    if (socketRef.current) {
-      socketRef.current.emit('ghost_race_abandon', {});
-      setState(initialState);
-    }
+    if (socketRef.current?.connected) socketRef.current.emit('ghost_race_abandon', {});
   }, []);
 
   const skipToNextRound = useCallback(() => {
-    if (socketRef.current) {
-      socketRef.current.emit('ghost_race_skip', {});
-    }
+    const { raceId, currentRound: round } = current.current;
+    if (socketRef.current?.connected) socketRef.current.emit('ghost_race_skip', { raceId, round });
+  }, []);
+
+  const retryResult = useCallback(() => {
+    if (socketRef.current?.connected) socketRef.current.emit('ghost_retry_result');
   }, []);
 
   const reset = useCallback(() => {
-    setState(initialState);
+    setState({ ...initialState, connected: !!socketRef.current?.connected });
   }, []);
 
   return {
     ...state,
     startRace,
+    retryResult,
     sendMove,
     sendComplete,
     abandonRace,
