@@ -69,8 +69,8 @@ export class User {
   @Column({ name: 'wca_id', type: 'varchar', nullable: true, length: 20 })
   wcaId: string | null;
 
-  @Column({ nullable: true, length: 2 })
-  country: string; // ISO 3166-1 alpha-2 code (e.g., 'US', 'GB', 'JP')
+  @Column({ type: 'varchar', nullable: true, length: 2 })
+  country: string | null; // ISO 3166-1 alpha-2 code (e.g., 'US', 'GB', 'JP')
 
   @OneToMany(() => UserPuzzleStats, (stats) => stats.user)
   puzzleStats: UserPuzzleStats[];

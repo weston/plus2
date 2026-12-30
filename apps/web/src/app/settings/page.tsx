@@ -1,12 +1,12 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import Link from 'next/link';
+import { SiteNav } from '@/components/SiteNav';
 import { useAuthStore } from '@/stores/auth';
-import { useCubePrefs } from '@/stores/cubePrefs';
+import { DEFAULT_CUBE_COLORS, editCubePreferences, useCubePrefs } from '@/stores/cubePrefs';
 import { TwistyCube } from '@/components/TwistyCube';
-import { authApi, keybindingsApi, usersApi , type UserPreferences } from '@/lib/api';
+import { authApi, keybindingsApi, usersApi } from '@/lib/api';
 import { ALL_MOVES, DEFAULT_KEYBINDINGS } from '@plus2/shared';
 import { CountryFlag, COUNTRIES } from '@/components/CountryFlag';
 
@@ -19,43 +19,33 @@ interface KeybindingProfile {
   bindings: Record<string, string>;
 }
 
-// Default cube face colors
-const DEFAULT_CUBE_COLORS: Record<string, string> = {
-  U: '#FFFFFF', // White
-  D: '#FFFF00', // Yellow
-  F: '#00FF00', // Green
-  B: '#0000FF', // Blue
-  R: '#FF0000', // Red
-  L: '#FFA500', // Orange
-};
-
-const DEFAULT_ANIMATION_SPEED = 3;
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
 
 export default function SettingsPage() {
+  const session = useAuthStore(s => s.sessionId);
+  return <Settings key={session} />;
+}
+
+function Settings() {
   const router = useRouter();
   const { user, accessToken, logout, _hasHydrated } = useAuthStore();
   const [activeTab, setActiveTab] = useState<SettingsTab>('controls');
 
   // Keybindings state
-  const [profiles, setProfiles] = useState<KeybindingProfile[]>([]);
+  const [profileError, setProfileError] = useState(false);
+  const [refresh, setRefresh] = useState(0);
   const [activeProfile, setActiveProfile] = useState<KeybindingProfile | null>(null);
   const [editingMove, setEditingMove] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [message, setMessage] = useState('');
 
-  // Appearance state
-  // Appearance controls stay locked until the server copy arrives — editing
-  // unhydrated defaults is how "change one color and everything else
-  // reverts" happened: the edit blocked hydration AND the next save wrote
-  // defaults over the user's real settings.
-  const [prefsLoaded, setPrefsLoaded] = useState(false);
-  const [cubeColors, setCubeColors] = useState<Record<string, string>>(DEFAULT_CUBE_COLORS);
-  const [cubeLogo, setCubeLogo] = useState<string | null>(null);
+  const { owner, load, save, retry, edit, colors: cubeColors, logo: cubeLogo, speed: animationSpeed } = useCubePrefs();
+  const prefsLoaded = owner === user?.id && load === 'ready';
   const [logoUploading, setLogoUploading] = useState(false);
   const [logoError, setLogoError] = useState('');
-  const [animationSpeed, setAnimationSpeed] = useState(DEFAULT_ANIMATION_SPEED);
-  const [isSavingPrefs, setIsSavingPrefs] = useState(false);
+  const [countrySaving, setCountrySaving] = useState(false);
+  const [providers, setProviders] = useState<{google: boolean; wca: boolean}>();
+  useEffect(editCubePreferences, [owner]);
 
   // Account state
   const [country, setCountry] = useState<string>('');
@@ -65,8 +55,8 @@ export default function SettingsPage() {
   // Load linked providers + handle the link-callback query (?linked / ?error).
   useEffect(() => {
     if (!accessToken) return;
-    const refresh = () => usersApi.getConnections(accessToken).then(setConnections).catch(() => {});
-    refresh();
+    usersApi.getConnections(accessToken).then(setConnections).catch(() => {});
+    authApi.providers().then(setProviders).catch(() => {});
     const params = new URLSearchParams(window.location.search);
     if (params.get('linked')) {
       setLinkMessage(`${params.get('linked') === 'wca' ? 'WCA' : 'Google'} account linked!`);
@@ -96,53 +86,23 @@ export default function SettingsPage() {
     }
   }, [user, accessToken, router, _hasHydrated]);
 
-  // Load profiles
   useEffect(() => {
     if (!accessToken) return;
-
-    keybindingsApi.getProfiles(accessToken).then((data) => {
-      setProfiles(data);
-      const active = data.find((p) => p.isActive);
-      if (active) setActiveProfile(active);
-    }).catch(() => {
-      // Failed to load keybinding profiles; leave existing state as-is
-    });
-  }, [accessToken]);
-
-  // Load preferences from server
-  useEffect(() => {
-    if (!accessToken) return;
-
-    usersApi.getPreferences(accessToken).then((prefs) => {
-      // A slow GET must never clobber edits the user already made while it
-      // was in flight (controls are locked until loaded, but belt & braces).
-      if (prefsDirtyRef.current) return;
-      if (prefs.cubeColors) {
-        const merged = { ...DEFAULT_CUBE_COLORS, ...prefs.cubeColors };
-        useCubePrefs.getState().setColors(merged);
-        setCubeColors(merged);
-      }
-      if (prefs.cubeLogo !== undefined) {
-        useCubePrefs.getState().setLogo(prefs.cubeLogo ?? null);
-        setCubeLogo(prefs.cubeLogo ?? null);
-      }
-      if (prefs.animationSpeed !== undefined) {
-        setAnimationSpeed(prefs.animationSpeed);
-        useCubePrefs.getState().setSpeed(prefs.animationSpeed);
-      }
-    }).catch(() => {
-      // Failed to load — unlock with defaults rather than locking forever.
-    }).finally(() => {
-      setPrefsLoaded(true);
-    });
-
-    // Load user profile for country
-    usersApi.getMe(accessToken).then((profile) => {
-      if (profile.country) {
-        setCountry(profile.country);
-      }
+    let active = true;
+    setProfileError(false);
+    keybindingsApi.getProfiles(accessToken).then(data => {
+      if (!active) return;
+      const selected = data.find(p => p.isActive);
+      if (selected) setActiveProfile(previous => previous || selected);
+      else setProfileError(true);
+    }).catch(() => { if (active) setProfileError(true); });
+    usersApi.getMe(accessToken).then(profile => {
+      if (!active) return;
+      setCountry(profile.country || '');
+      if (profile.email) useAuthStore.getState().updateUser({ email: profile.email });
     }).catch(() => {});
-  }, [accessToken]);
+    return () => { active = false; };
+  }, [accessToken, refresh]);
 
   const handleKeyCapture = (e: KeyboardEvent) => {
     if (!editingMove || !activeProfile) return;
@@ -220,103 +180,13 @@ export default function SettingsPage() {
     }
   };
 
-  // Debounced, single-flight, latest-wins preference saves. A color-picker
-  // drag fires onChange dozens of times; firing a PUT per tick let concurrent
-  // read-merge-write requests interleave on the server, so a STALE write
-  // could land last and "revert" the user's pick. Instead: coalesce edits,
-  // keep at most one request in flight, and always send the newest state.
-  const prefsDirtyRef = useRef(false);
-  const pendingPrefsRef = useRef<UserPreferences | null>(null);
-  const prefsInFlightRef = useRef(false);
-  const prefsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleColorChange = (face: string, color: string) => edit({ cubeColors: { ...cubeColors, [face]: color } });
+  const handleAnimationSpeedChange = (speed: number) => edit({ animationSpeed: speed });
+  const resetColorsToDefaults = () => edit({ cubeColors: DEFAULT_CUBE_COLORS });
 
-  const flushPreferences = async () => {
-    if (prefsInFlightRef.current) return; // the in-flight finisher re-queues
-    const body = pendingPrefsRef.current;
-    if (!body || !accessToken) return;
-    pendingPrefsRef.current = null;
-    prefsInFlightRef.current = true;
-    setIsSavingPrefs(true);
-    try {
-      await usersApi.updatePreferences(accessToken, body);
-    } catch {
-      // Re-queue what failed under anything newer, and surface it.
-      pendingPrefsRef.current = { ...body, ...(pendingPrefsRef.current ?? {}) };
-      setMessage('Failed to save preferences');
-    } finally {
-      prefsInFlightRef.current = false;
-      setIsSavingPrefs(false);
-      if (pendingPrefsRef.current) {
-        prefsTimerRef.current = setTimeout(flushPreferences, 400);
-      }
-    }
-  };
-
-  const savePreferences = (prefs: UserPreferences) => {
-    prefsDirtyRef.current = true;
-    pendingPrefsRef.current = { ...(pendingPrefsRef.current ?? {}), ...prefs };
-    if (prefsTimerRef.current) clearTimeout(prefsTimerRef.current);
-    prefsTimerRef.current = setTimeout(flushPreferences, 400);
-  };
-
-  // Flush pending edits when leaving. Client-side route changes run the
-  // unmount cleanup; HARD navigations (reload, typed URL, closed tab) do NOT
-  // unmount React, so pagehide + fetch keepalive covers those — otherwise an
-  // edit inside the debounce window would never reach the server and a later
-  // hydration would revert it.
-  useEffect(() => {
-    const flushKeepalive = () => {
-      const body = pendingPrefsRef.current;
-      if (!body || !accessToken) return;
-      pendingPrefsRef.current = null;
-      fetch(`${API_BASE}/users/me/preferences`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
-        body: JSON.stringify(body),
-        keepalive: true,
-      }).catch(() => {});
-    };
-    window.addEventListener('pagehide', flushKeepalive);
-    return () => {
-      window.removeEventListener('pagehide', flushKeepalive);
-      if (prefsTimerRef.current) clearTimeout(prefsTimerRef.current);
-      flushKeepalive();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accessToken]);
-
-  // Cube color handlers
-  const handleColorChange = (face: string, color: string) => {
-    const newColors = { ...cubeColors, [face]: color };
-    setCubeColors(newColors);
-    const cubePrefs = useCubePrefs.getState();
-    cubePrefs.setColors(newColors); // apply everywhere + localStorage
-    cubePrefs.markModified(); // hydration must not revert this session's edits
-    savePreferences({ cubeColors: newColors });
-  };
-
-  // Animation speed handler
-  const handleAnimationSpeedChange = (speed: number) => {
-    setAnimationSpeed(speed);
-    const cubePrefs = useCubePrefs.getState();
-    cubePrefs.setSpeed(speed);
-    cubePrefs.markModified();
-    savePreferences({ animationSpeed: speed });
-  };
-
-  const resetColorsToDefaults = () => {
-    setCubeColors(DEFAULT_CUBE_COLORS);
-    const cubePrefs = useCubePrefs.getState();
-    cubePrefs.setColors(DEFAULT_CUBE_COLORS);
-    cubePrefs.markModified();
-    savePreferences({ cubeColors: DEFAULT_CUBE_COLORS });
-    setMessage('Colors reset to defaults');
-    setTimeout(() => setMessage(''), 3000);
-  };
-
-  // Cube logo: downscale client-side, upload to Imgur via the API, store URL.
   const handleLogoUpload = async (file: File | undefined | null) => {
-    if (!file || !accessToken) return;
+    if (!file || !accessToken || !prefsLoaded || save !== 'idle') return;
+    const session = useAuthStore.getState().sessionId;
     setLogoError('');
     setLogoUploading(true);
     try {
@@ -343,11 +213,10 @@ export default function SettingsPage() {
         img.src = objUrl;
       });
 
+      if (useAuthStore.getState().sessionId !== session) return;
       const { url } = await usersApi.uploadLogo(accessToken, dataUrl);
-      setCubeLogo(url);
-      const cubePrefs = useCubePrefs.getState();
-      cubePrefs.setLogo(url);
-      cubePrefs.markModified();
+      if (useAuthStore.getState().sessionId !== session) return;
+      useCubePrefs.getState().uploaded(url);
       setMessage('Logo uploaded!');
       setTimeout(() => setMessage(''), 3000);
     } catch (e) {
@@ -357,29 +226,28 @@ export default function SettingsPage() {
     }
   };
 
-  const handleLogoRemove = () => {
-    setCubeLogo(null);
-    const cubePrefs = useCubePrefs.getState();
-    cubePrefs.setLogo(null);
-    cubePrefs.markModified();
-    savePreferences({ cubeLogo: null });
-  };
+  const handleLogoRemove = () => edit({ cubeLogo: null });
 
   const handleCountryChange = async (newCountry: string) => {
     if (!accessToken) return;
+    const previous = country;
+    setCountrySaving(true);
     setCountry(newCountry);
     try {
-      await usersApi.updateCountry(accessToken, newCountry);
+      await usersApi.updateCountry(accessToken, newCountry || null);
       setMessage('Country updated!');
       setTimeout(() => setMessage(''), 3000);
     } catch {
+      setCountry(previous);
       setMessage('Failed to update country');
+    } finally {
+      setCountrySaving(false);
     }
   };
 
   const handleLogout = () => {
     logout();
-    router.push('/');
+    router.replace('/login');
   };
 
   if (!user) return null;
@@ -429,29 +297,16 @@ export default function SettingsPage() {
   ];
 
   return (
-    <div className="min-h-screen p-8">
-      <div className="max-w-4xl mx-auto">
-        {/* Header */}
-        <header className="flex justify-between items-center mb-8">
-          <div className="flex items-center gap-4">
-            <Link href="/dashboard" className="text-gray-400 hover:text-white">
-              ← Back
-            </Link>
-            <h1 className="text-2xl font-bold">Settings</h1>
-          </div>
-        </header>
-
-        {/* Tab Navigation */}
-        <div className="flex gap-1 mb-6 bg-gray-900 p-1 rounded-lg">
+    <>
+      <SiteNav />
+      <main className="wrap page settings-page">
+        <div className="page-heading"><h1>Settings</h1></div>
+        <div className="segmented settings-nav mb-6">
           {tabs.map((tab) => (
             <button
               key={tab.id}
-              onClick={() => setActiveTab(tab.id)}
-              className={`flex-1 py-2 px-4 rounded-md font-medium transition-all ${
-                activeTab === tab.id
-                  ? 'bg-gray-700 text-white'
-                  : 'text-gray-400 hover:text-white hover:bg-gray-800'
-              }`}
+              onClick={() => { setActiveTab(tab.id); setEditingMove(null); setMessage(''); }}
+              aria-pressed={activeTab === tab.id}
             >
               {tab.label}
             </button>
@@ -459,7 +314,7 @@ export default function SettingsPage() {
         </div>
 
         {message && (
-          <div className={`mb-4 p-3 rounded ${
+          <div role="status" className={`mb-4 p-3 rounded ${
             message.includes('Failed') ? 'bg-red-900/50' : 'bg-green-900/50'
           }`}>
             {message}
@@ -467,13 +322,17 @@ export default function SettingsPage() {
         )}
 
         {/* Controls Tab */}
-        {activeTab === 'controls' && (
+        {activeTab === 'controls' && !activeProfile && <section className="card">
+          {profileError ? <div role="alert">Couldn’t load your controls. <button className="text-link" onClick={() => setRefresh(r => r + 1)}>Try again</button></div> :
+            <p role="status">Loading your controls…</p>}
+        </section>}
+        {activeTab === 'controls' && activeProfile && (
           <div className="card">
-            <div className="flex items-center justify-between mb-6">
+            <div className="spread flex-wrap mb-6">
               <h2 className="text-xl font-semibold">Keybindings</h2>
               <div className="flex gap-2">
                 <button
-                  onClick={resetBindingsToDefaults}
+                  disabled={isSaving} onClick={resetBindingsToDefaults}
                   className="btn btn-secondary text-sm"
                 >
                   Reset to Defaults
@@ -489,7 +348,7 @@ export default function SettingsPage() {
             </div>
 
             <p className="text-gray-400 mb-6">
-              Click on a move to change its keybinding, then press the new key.
+              Select a move, then press its new key. Press Escape to cancel.
             </p>
 
             <div className="grid md:grid-cols-2 gap-6">
@@ -519,10 +378,10 @@ export default function SettingsPage() {
         {/* Appearance Tab */}
         {activeTab === 'appearance' && (
           <div className="card">
-            <div className="flex items-center justify-between mb-6">
+            <div className="spread flex-wrap mb-6">
               <h2 className="text-xl font-semibold">Cube Colors</h2>
               <button
-                onClick={resetColorsToDefaults}
+                disabled={!prefsLoaded} onClick={resetColorsToDefaults}
                 className="btn btn-secondary text-sm"
               >
                 Reset to Defaults
@@ -531,13 +390,14 @@ export default function SettingsPage() {
 
             <p className="text-gray-400 mb-6">
               Customize the colors of each face of the cube.
-              {!prefsLoaded && <span className="text-gray-500"> Loading your settings…</span>}
+              {load === 'loading' && <span role="status"> Loading your settings…</span>}
             </p>
 
             {/* Everything below edits preferences — locked until the saved
                 copy has hydrated, so an early edit can't overwrite settings
                 that simply hadn't loaded yet. */}
-            <div className={prefsLoaded ? '' : 'pointer-events-none opacity-50'} aria-busy={!prefsLoaded}>
+            {load === 'error' && <div className="alert-line" role="alert">Couldn’t load your cube settings. <button className="text-link" onClick={retry}>Try again</button></div>}
+            <fieldset disabled={!prefsLoaded || logoUploading} className="min-w-0 disabled:opacity-60" aria-busy={!prefsLoaded}>
             {/* Live preview */}
             <div className="mb-6">
               <TwistyCube puzzleSize="3x3" scramble="" faceColors={cubeColors} logoUrl={cubeLogo} animationSpeed={animationSpeed} draggable className="h-72 md:h-96" />
@@ -563,6 +423,7 @@ export default function SettingsPage() {
                   </div>
                   <input
                     type="color"
+                    aria-label={face + " face color"}
                     value={color}
                     onChange={(e) => handleColorChange(face, e.target.value)}
                     className="w-full h-10 rounded cursor-pointer bg-transparent"
@@ -575,9 +436,7 @@ export default function SettingsPage() {
             <div className="mt-8 pt-6 border-t border-gray-700">
               <h2 className="text-xl font-semibold mb-2">Cube Logo</h2>
               <p className="text-gray-400 mb-4">
-                Like a real cube&apos;s brand sticker: upload an image and it appears on
-                the center of your white face — everywhere your cube is shown, including
-                on your opponents&apos; screens.
+                Your logo appears on your cube’s top center sticker. Opponents can see it too.
               </p>
               <div className="flex items-center gap-4">
                 {cubeLogo ? (
@@ -588,10 +447,11 @@ export default function SettingsPage() {
                     None
                   </div>
                 )}
-                <label className={`btn btn-secondary px-4 py-2 cursor-pointer ${logoUploading ? 'opacity-50 pointer-events-none' : ''}`}>
+                <label className={`btn btn-secondary px-4 py-2 cursor-pointer ${logoUploading || save !== 'idle' ? 'opacity-50 pointer-events-none' : ''}`}>
                   {logoUploading ? 'Uploading…' : cubeLogo ? 'Replace Logo' : 'Upload Logo'}
                   <input
                     type="file"
+                    disabled={save !== "idle"}
                     accept="image/*"
                     className="hidden"
                     onChange={(e) => {
@@ -619,6 +479,7 @@ export default function SettingsPage() {
               <div className="bg-gray-800 p-4 rounded-lg">
                 <input
                   type="range"
+                  aria-label="Animation speed"
                   min="0"
                   max="10"
                   step="0.5"
@@ -636,11 +497,12 @@ export default function SettingsPage() {
               </div>
             </div>
 
-            </div>
-
-            {isSavingPrefs && (
-              <div className="mt-4 text-sm text-gray-400">Saving...</div>
-            )}
+            </fieldset>
+            {save === 'error' && <div role="alert" className="alert-line spread mt-4">
+              <span>Changes aren’t saved. Check your settings or try again.</span>
+              <button className="btn btn-secondary shrink-0" onClick={retry}>Retry save</button>
+            </div>}
+            {(save === 'pending' || save === 'saving') && <p role="status" className="status-note mt-4">Saving…</p>}
           </div>
         )}
 
@@ -657,7 +519,7 @@ export default function SettingsPage() {
                 </div>
                 <div className="flex justify-between items-center py-3 border-b border-gray-700">
                   <span className="text-gray-400">Email</span>
-                  <span>{user.email}</span>
+                  <span className="truncate ml-3">{user.email || "Unavailable"}</span>
                 </div>
                 <div className="flex justify-between items-center py-3 border-b border-gray-700">
                   <span className="text-gray-400">Current League</span>
@@ -682,7 +544,7 @@ export default function SettingsPage() {
                   {connections?.google ? (
                     <span className="text-green-400 text-sm">&#10003; Linked</span>
                   ) : (
-                    <button onClick={() => handleLink('google')} className="btn btn-secondary text-sm py-1 px-4">Link</button>
+                    providers?.google ? <button onClick={() => handleLink('google')} className="btn btn-secondary">Link</button> : <span className="muted text-sm">Unavailable</span>
                   )}
                 </div>
                 <div className="flex justify-between items-center py-2">
@@ -692,7 +554,7 @@ export default function SettingsPage() {
                   {connections?.wca ? (
                     <span className="text-green-400 text-sm">&#10003; Linked</span>
                   ) : (
-                    <button onClick={() => handleLink('wca')} className="btn btn-secondary text-sm py-1 px-4">Link</button>
+                    providers?.wca ? <button onClick={() => handleLink('wca')} className="btn btn-secondary">Link</button> : <span className="muted text-sm">Unavailable</span>
                   )}
                 </div>
               </div>
@@ -706,11 +568,12 @@ export default function SettingsPage() {
               <div className="flex items-center gap-4">
                 <CountryFlag country={country} size="lg" />
                 <select
-                  value={country}
+                  aria-label="Country"
+                  disabled={countrySaving} value={country}
                   onChange={(e) => handleCountryChange(e.target.value)}
-                  className="flex-1 px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="flex-1 min-w-0 px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                 >
-                  <option value="">Select a country</option>
+                  <option value="">No flag</option>
                   {COUNTRIES.map((c) => (
                     <option key={c.code} value={c.code}>
                       {c.name}
@@ -721,18 +584,18 @@ export default function SettingsPage() {
             </div>
 
             <div className="card">
-              <h2 className="text-xl font-semibold mb-6">Danger Zone</h2>
+              <h2 className="text-xl font-semibold mb-4">This device</h2>
 
               <button
                 onClick={handleLogout}
-                className="btn btn-danger"
+                className="btn btn-secondary"
               >
-                Log Out
+                Sign out
               </button>
             </div>
           </div>
         )}
-      </div>
-    </div>
+      </main>
+    </>
   );
 }

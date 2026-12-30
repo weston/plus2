@@ -6,6 +6,7 @@ interface RequestOptions {
   method?: string;
   body?: unknown;
   token?: string | null;
+  keepalive?: boolean;
 }
 
 export class ApiError extends Error {
@@ -68,6 +69,7 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
       method,
       headers,
       body: body ? JSON.stringify(body) : undefined,
+      keepalive: options.keepalive,
     });
   };
 
@@ -193,8 +195,8 @@ export const usersApi = {
       body: { username },
     }),
 
-  updateCountry: (token: string, country: string) =>
-    request<{ country: string }>('/users/me/country', {
+  updateCountry: (token: string, country: string | null) =>
+    request<{ country: string | null }>('/users/me/country', {
       method: 'PUT',
       token,
       body: { country },
@@ -218,6 +220,7 @@ export const usersApi = {
       method: 'PUT',
       token,
       body: preferences,
+      keepalive: true,
     }),
 
   getMmrHistory: (userId: string) =>

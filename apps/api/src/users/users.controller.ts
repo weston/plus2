@@ -14,7 +14,7 @@ import {
   forwardRef, Post } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { UsersService } from './users.service';
-import { IsString, MinLength, MaxLength, Matches, IsNumber, IsOptional, IsObject, Min, Max, Length } from 'class-validator';
+import { IsString, MinLength, MaxLength, Matches, IsNumber, IsOptional, IsObject, Min, Max, Length, ValidateIf } from 'class-validator';
 import { MatchesService } from '../matches/matches.service';
 import { SoloService } from '../solo/solo.service';
 import type { PuzzleSize, WcaAchievements } from '@plus2/shared';
@@ -51,10 +51,11 @@ class UploadLogoDto {
 }
 
 class UpdateCountryDto {
+  @ValidateIf((_object, value) => value !== null)
   @IsString()
   @Length(2, 2)
   @Matches(/^[A-Z]{2}$/)
-  country: string;
+  country: string | null;
 }
 
 @Controller('users')

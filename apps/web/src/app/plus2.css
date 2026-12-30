@@ -449,3 +449,31 @@ button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible,s
 .local-auth label { display:grid; gap:6px; }
 .local-auth input { font-size:1rem; }
 
+
+/* Settings */
+.settings-page { max-width:900px; }
+.settings-nav { display:flex; width:100%; padding:5px; border:1px solid var(--card-border); border-radius:13px; }
+.settings-nav > button { flex:1; font-size:.89rem; padding:12px; }
+.settings-page .bg-gray-800 { background:var(--surface-2); }
+.settings-page button.bg-gray-800:hover { background:var(--surface-2-border); }
+.settings-page h4,.settings-page .text-gray-400 { color:var(--text-muted); }
+.settings-page h4 { font-size:.83rem; }
+.settings-page .key-badge { white-space:nowrap; color:var(--text); text-align:center; }
+.settings-page .text-gray-600 { color:var(--text-muted); }
+.settings-page .border-gray-700 { border-color:var(--card-border); }
+.settings-page p { font-size:.91rem; line-height:1.6; }
+.settings-page fieldset .cube-container { height:280px; background:none; }
+.settings-page input[type=range] { accent-color:var(--accent); }
+.settings-page .alert-line .btn { color:var(--text); }
+@media(max-width:600px) {
+ .settings-page .card { padding:18px 14px; }
+ .settings-nav > button { padding:12px 4px; font-size:.78rem; }
+ .settings-page .btn { padding-inline:11px; font-size:.8rem; }
+ .settings-page .grid button { flex-wrap:wrap; gap:4px; }
+ .settings-page .bg-gray-800.p-4 { padding:10px; font-size:.83rem; }
+ .settings-page fieldset .cube-container { height:196px; }
+ .settings-page fieldset .flex { flex-wrap:wrap; }
+ .settings-page p { font-size:.84rem; }
+ .settings-page .alert-line { flex-wrap:wrap; }
+}
+

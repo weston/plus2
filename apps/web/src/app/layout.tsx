@@ -3,6 +3,7 @@ import '@fontsource-variable/inter';
 import '@fontsource-variable/space-grotesk';
 import './globals.css';
 import './plus2.css';
+import { CubePreferenceSync } from '@/stores/cubePrefs';
 import { IncomingChallengeBanner } from '@/components/IncomingChallengeBanner';
 
 
@@ -26,6 +27,7 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
       <body>
+        <CubePreferenceSync />
         {children}
         <IncomingChallengeBanner />
       </body>

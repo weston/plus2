@@ -351,7 +351,7 @@ export class UsersService {
     return { url: link };
   }
 
-  async updateCountry(userId: string, country: string) {
+  async updateCountry(userId: string, country: string | null) {
     await this.userRepository.update(userId, { country });
     return { country };
   }
