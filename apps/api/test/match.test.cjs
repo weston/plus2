@@ -1,3 +1,4 @@
+const {interruptWrites} = require('./database.cjs');
 const assert = require('node:assert/strict');
 const { dataTest, size } = require('./fixtures.cjs');
 
@@ -111,19 +112,18 @@ dataTest('M03 | a concurrent finish and forfeit award each player one game', asy
 
 dataTest('M12 | a failed save rolls back score, rating and stats before a retry', async ({game, a, b, repo, stats, matches}) => {
   const m = await game();
-  const db = repo.Solve.manager;
   await matches.startRound(m.id, 1);
   await matches.recordSolveComplete(m.id, 1, a, 12500);
-  await db.query("CREATE TRIGGER fail BEFORE UPDATE ON solves BEGIN SELECT RAISE(ABORT, 'interrupt'); END");
+  const restoreSolve = await interruptWrites(repo.Solve, 'UPDATE');
   await assert.rejects(matches.recordDNF(m.id, 1, b), /interrupt/);
-  await db.query('DROP TRIGGER fail');
+  await restoreSolve();
   assert.equal((await stats(a)).solvesCompleted, 0);
   assert.equal((await matches.getMatch(m.id)).player1Score, 0);
   await matches.recordDNF(m.id, 1, b);
   assert.equal((await stats(a)).solvesCompleted, 1);
-  await db.query("CREATE TRIGGER fail BEFORE UPDATE ON matches BEGIN SELECT RAISE(ABORT, 'interrupt'); END");
+  const restoreMatch = await interruptWrites(repo.Match, 'UPDATE');
   await assert.rejects(matches.forfeitMatch(m.id, b), /interrupt/);
-  await db.query('DROP TRIGGER fail');
+  await restoreMatch();
   assert.equal((await stats(a)).gamesPlayed, 0);
   await matches.forfeitMatch(m.id, b);
   assert.equal((await stats(a)).gamesPlayed, 1);

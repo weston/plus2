@@ -1,3 +1,4 @@
+const {interruptWrites} = require('./database.cjs');
 const assert = require('node:assert/strict');
 const {dataTest, shared, size, load} = require('./fixtures.cjs');
 const {pageLimit, pageNumber} = load('pagination');
@@ -47,10 +48,7 @@ dataTest('A failed activation preserves the old profile', async ({a, keys, repo}
   const initial = await keys.createProfile(a, 'First');
   await keys.activateProfile(a, initial.id);
   const next = await keys.createProfile(a, 'Next');
-  await repo.KeybindingProfile.query(
-    "CREATE TRIGGER prevent_activation BEFORE UPDATE ON keybinding_profiles " +
-    "WHEN NEW.is_active = 1 BEGIN SELECT RAISE(ABORT, 'interruption'); END",
-  );
+  await interruptWrites(repo.KeybindingProfile, 'UPDATE', true);
   await assert.rejects(keys.activateProfile(a, next.id), /interruption/);
   assert.equal((await keys.getActiveProfile(a)).id, initial.id);
 });

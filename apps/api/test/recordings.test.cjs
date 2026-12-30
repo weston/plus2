@@ -1,3 +1,4 @@
+const {interruptWrites} = require('./database.cjs');
 const assert = require('node:assert/strict');
 const { dataTest, size } = require('./fixtures.cjs');
 
@@ -27,12 +28,11 @@ dataTest('G09 | five DNFs cannot enter the ranked ghost pool', async ({a, b, sol
 });
 
 dataTest('G10 | failed children roll back the parent and older empty or incomplete rows stay hidden', async ({a,b,repo,solo}) => {
-  const db = repo.SoloSolve.manager;
-  await db.query("CREATE TRIGGER fail BEFORE INSERT ON solo_solves BEGIN SELECT RAISE(ABORT, 'interrupt'); END");
+  const restoreSoloSolve = await interruptWrites(repo.SoloSolve, 'INSERT');
   const solves = [{roundNumber: 1, scramble: 'U R', timeMs: 10500, moves: []}];
   await assert.rejects(solo.recordGhost(a, size, 1000, solves), /interrupt/);
   assert.equal(await repo.SoloSession.count(), 0);
-  await db.query('DROP TRIGGER fail');
+  await restoreSoloSolve();
   await repo.SoloSession.save({userId:a, status:'completed', puzzleSize:size, totalRounds:1, completedRounds:1});
   assert.equal(await solo.findGhostToRace(b, size), null);
   assert.equal(await solo.getAvailableGhostCountFromUser(b, a, size), 0);

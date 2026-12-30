@@ -45,42 +45,32 @@ for (const status of ['completed', 'forfeited']) {
   });
 }
 
-test('History query projects both identities and preserves totals on empty pages', async () => {
-  const { DataSource } = require('typeorm');
+test('History query projects both identities and preserves totals on empty pages', async t => {
+  const {testDatabase} = require('./database.cjs');
   const { MatchesService } = require('../dist/matches/matches.service');
-  const db = await new DataSource({
-    type: 'better-sqlite3',
-    database: ':memory:',
-    entities: [__dirname + '/../dist/**/*.entity.js'],
-    synchronize: true,
-  }).initialize();
+  const db = await testDatabase(t);
+  const users = db.getRepository('User');
+  const [first, second] = await users.save(['First', 'Second'].map(username =>
+    users.create({ username, email: username + '@example.invalid', isAdmin: true }),
+  ));
+  const matches = db.getRepository('Match');
+  await matches.save(matches.create({
+    puzzleSize: '3x3', player1Id: first.id, player2Id: second.id,
+    player1Score: 3, player2Score: 1, winnerId: first.id, status: 'completed',
+    player1MmrBefore: 1000, player1MmrAfter: 1032,
+    player2MmrBefore: 1000, player2MmrAfter: 968,
+  }));
 
-  try {
-    const users = db.getRepository('User');
-    const [first, second] = await users.save(['First', 'Second'].map(username =>
-      users.create({ username, email: username + '@example.invalid', isAdmin: true }),
-    ));
-    const matches = db.getRepository('Match');
-    await matches.save(matches.create({
-      puzzleSize: '3x3', player1Id: first.id, player2Id: second.id,
-      player1Score: 3, player2Score: 1, winnerId: first.id, status: 'completed',
-      player1MmrBefore: 1000, player1MmrAfter: 1032,
-      player2MmrBefore: 1000, player2MmrAfter: 968,
-    }));
-
-    const service = new MatchesService(matches, db.getRepository('Solve'), {});
-    const controller = new UsersController({}, service);
-    for (const { id } of [first, second]) {
-      const [match] = (await service.getUserMatches(id)).matches;
-      assert.deepEqual(JSON.parse(JSON.stringify(match.player1)), { id: first.id, username: 'First' });
-      assert.deepEqual(JSON.parse(JSON.stringify(match.player2)), { id: second.id, username: 'Second' });
-      const [entry] = (await controller.getUserMatches(id, 1)).matches;
-      assert.deepEqual(Object.keys(entry).sort(), publicFields);
-      assert.equal(entry.player1MmrAfter, 1032);
-      assert.equal(entry.player2MmrAfter, 968);
-      assert.deepEqual(await controller.getUserMatches(id, 2), { matches: [], total: 1 });
-    }
-  } finally {
-    await db.destroy();
+  const service = new MatchesService(matches, db.getRepository('Solve'), {});
+  const controller = new UsersController({}, service);
+  for (const { id } of [first, second]) {
+    const [match] = (await service.getUserMatches(id)).matches;
+    assert.deepEqual(JSON.parse(JSON.stringify(match.player1)), { id: first.id, username: 'First' });
+    assert.deepEqual(JSON.parse(JSON.stringify(match.player2)), { id: second.id, username: 'Second' });
+    const [entry] = (await controller.getUserMatches(id, 1)).matches;
+    assert.deepEqual(Object.keys(entry).sort(), publicFields);
+    assert.equal(entry.player1MmrAfter, 1032);
+    assert.equal(entry.player2MmrAfter, 968);
+    assert.deepEqual(await controller.getUserMatches(id, 2), { matches: [], total: 1 });
   }
 });
