@@ -1,288 +1,155 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { ArrowRight, ArrowUpRight, Check, ChevronRight, Keyboard, Pause, Play, RotateCcw, Smartphone, Swords, Timer, Trophy } from 'lucide-react';
+import { RANKED_HUMAN_WAIT_MS, WINS_NEEDED } from '@plus2/shared';
+import { leaderboardApi } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { TwistyCube } from '@/components/TwistyCube';
-import { LeagueBadge } from '@/components/LeagueBadge';
-import { leaderboardApi } from '@/lib/api';
-import { LEAGUE_TIERS } from '@plus2/shared';
+import { Brand, SiteNav } from '@/components/SiteNav';
+import { formatMs } from '@/components/PlayControls';
+import { useResource } from '@/hooks/useResource';
 
-// Fallback twisting when no recorded solve is available: a scramble-ish pool
-// that cycles so the cube keeps evolving instead of ping-ponging.
-const HERO_MOVE_POOL = [
-  'R', 'U', "F'", 'D', 'L', "B'", 'U', "R'", 'F', "D'", 'B', 'L',
-  "U'", 'R', 'D', "F'", "L'", 'B', 'U', 'R', "D'", 'F', "B'", "L'",
-];
+type Showcase = NonNullable<Awaited<ReturnType<typeof leaderboardApi.getShowcase>>>;
 
-interface ShowcaseSolve {
-  scramble: string;
-  timeMs: number;
-  username: string;
-  moves: Array<{ move: string; tMs: number }>;
-}
-
-// The hero cube replays REAL recorded solves from the community, with their
-// true move timing — then loads the next one.
-function HeroCube() {
-  const [replay, setReplay] = useState<ShowcaseSolve | null>(null);
-  const [fallback, setFallback] = useState(false);
-  const [moves, setMoves] = useState<string[]>([]);
-  const idxRef = useRef(0);
-  const genRef = useRef(0);
-
-  const loadNext = () => {
-    leaderboardApi
-      .getShowcase()
-      .then((solve) => {
-        if (solve && solve.moves.length >= 4) {
-          setReplay(solve);
-        } else {
-          setFallback(true);
-        }
-      })
-      .catch(() => setFallback(true));
-  };
-
-  useEffect(() => {
-    loadNext();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Schedule the recorded moves at their true timestamps; pause, then fetch
-  // the next solve.
-  useEffect(() => {
-    if (!replay) return;
-    genRef.current += 1;
-    const gen = genRef.current;
-    setMoves([]);
-    const timers = replay.moves.map((m) =>
-      setTimeout(() => {
-        if (genRef.current === gen) setMoves((prev) => [...prev, m.move]);
-      }, m.tMs + 800),
-    );
-    const total = replay.moves[replay.moves.length - 1]?.tMs ?? 0;
-    const nextTimer = setTimeout(loadNext, total + 4000);
-    return () => {
-      timers.forEach(clearTimeout);
-      clearTimeout(nextTimer);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [replay]);
-
-  // Fallback: endless pool twisting (e.g. brand-new database).
-  useEffect(() => {
-    if (!fallback) return;
-    const iv = setInterval(() => {
-      const move = HERO_MOVE_POOL[idxRef.current % HERO_MOVE_POOL.length];
-      idxRef.current += 1;
-      setMoves((prev) => [...prev, move]);
-    }, 900);
-    return () => clearInterval(iv);
-  }, [fallback]);
-
-  return (
-    <div className="card relative overflow-hidden">
-      {/* Mimic the real match header so the hero shows the actual product */}
-      <div className="flex items-center justify-between mb-3">
-        <div className="flex items-center gap-2">
-          <span className="font-bold text-sm">{replay ? replay.username : 'your opponent'}</span>
-          <LeagueBadge league="diamond" size="sm" />
-          <span className="text-[10px] font-bold bg-purple-600 text-white rounded px-1.5 py-0.5">
-            REPLAY
-          </span>
-        </div>
-        <span className="font-mono text-sm text-gray-400">
-          {replay ? (replay.timeMs / 1000).toFixed(2) : '12.48'}
-        </span>
-      </div>
-      <TwistyCube
-        puzzleSize="3x3"
-        scramble={replay?.scramble || ''}
-        moves={moves}
-        animationSpeed={4}
-        className="h-64 md:h-80"
-      />
-      <p className="text-center text-xs text-gray-500 mt-3">
-        {replay ? `A real solve by ${replay.username}` : 'Live opponent view'}
-      </p>
-    </div>
-  );
-}
-
-// Inline SVG icons (emoji render as tofu on systems without emoji fonts).
-const ICONS: Record<string, JSX.Element> = {
-  bolt: (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-7 h-7">
-      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-    </svg>
-  ),
-  ghost: (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-7 h-7">
-      <path d="M5 11a7 7 0 0 1 14 0v9l-2.5-2-2.5 2-2-2-2 2-2.5-2L5 20Z" />
-      <circle cx="9.5" cy="11" r="0.5" fill="currentColor" />
-      <circle cx="14.5" cy="11" r="0.5" fill="currentColor" />
-    </svg>
-  ),
-  trophy: (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-7 h-7">
-      <path d="M8 21h8M12 17v4M7 4h10v6a5 5 0 0 1-10 0Z" />
-      <path d="M7 6H4a2 2 0 0 0 2 4h1M17 6h3a2 2 0 0 1-2 4h-1" />
-    </svg>
-  ),
-  link: (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-7 h-7">
-      <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-      <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-    </svg>
-  ),
-  chat: (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-7 h-7">
-      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z" />
-    </svg>
-  ),
-  chart: (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-7 h-7">
-      <path d="M3 3v18h18" />
-      <path d="m7 14 4-4 3 3 5-6" />
-    </svg>
-  ),
+// A finite reversible sequence when there are no published solves yet.
+const demo = {
+  scramble: "R U F' D L2 B R' U2",
+  moves: ['U2', 'R', "B'", 'L2', "D'", 'F', "U'", "R'"].map((move, i) => ({move, tMs: 680 * i})),
 };
 
-const FEATURES: Array<{ icon: string; title: string; body: string }> = [
-  {
-    icon: 'bolt',
-    title: 'Live races',
-    body: "Go head to head and watch your opponent's cube turn in real time.",
-  },
-  {
-    icon: 'ghost',
-    title: 'Ghost racing',
-    body: 'Nobody online? Race a recording of a real player at your level.',
-  },
-  {
-    icon: 'trophy',
-    title: 'Ranked',
-    body: 'Win races, climb from Bronze to Grandmaster.',
-  },
+function ShowcaseCube() {
+  const [recording, setRecording] = useState<Showcase | null>(null);
+  const [round, setRound] = useState(0);
+  const [index, setIndex] = useState(0);
+  const [ready, setReady] = useState(false);
+  const [paused, setPaused] = useState(true);
+  const [hidden, setHidden] = useState(false);
+  const sequence = recording ?? demo;
+  const finished = index === sequence.moves.length;
+
+  useEffect(() => {
+    setPaused(window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const check = () => setHidden(document.hidden);
+    check();
+    document.addEventListener('visibilitychange', check);
+    return () => document.removeEventListener('visibilitychange', check);
+  }, []);
+
+  useEffect(() => {
+    let current = true;
+    void leaderboardApi.getShowcase().then(solve => {
+      if (current && solve && solve.moves?.length >= 4) {
+        setIndex(0);
+        setRecording(solve);
+      }
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [round]);
+
+  useEffect(() => {
+    if (!ready || hidden || paused) return;
+    if (finished) {
+      const timer = setTimeout(() => {
+        setIndex(0);
+        if (recording) setRound(n => n + 1);
+      }, 3300);
+      return () => clearTimeout(timer);
+    }
+    const delay = index ? sequence.moves[index].tMs - sequence.moves[index-1].tMs : 1050;
+    const timer = setTimeout(() => setIndex(index + 1), Math.max(35, Math.min(delay, 1800)));
+    return () => clearTimeout(timer);
+  }, [sequence, recording, index, paused, ready, hidden, finished]);
+
+  return <figure className="showcase">
+    <div className="hero-visual">
+      <svg viewBox="0 0 560 440" className="orbit" fill="none" aria-hidden="true">
+        <g transform="rotate(-24 280 220)">
+          <ellipse cx="280" cy="220" rx="275" ry="137" stroke="currentColor" opacity=".24" />
+          <ellipse cx="280" cy="220" rx="292" ry="155" stroke="currentColor" strokeDasharray="3 9" opacity=".35" />
+          <path d="M8 200q4-23 31-49m491 126q-12 17-41 30" stroke="currentColor" strokeLinecap="round" strokeWidth="4" />
+          <circle cx="520" cy="153" r="5" fill="currentColor" />
+          <circle cx="44" cy="289" r="5" fill="#8296fc" />
+        </g>
+        <path fill="currentColor" d="M128 53q1 16 16 17-15 1-16 17-1-16-16-17 15-1 16-17Zm290 302q2 19 19 21-17 2-19 21-2-19-19-21 17-2 19-21Z" />
+        <path stroke="#abb4ff" strokeWidth="3" d="M439 68v16m-8-8h16M136 348v17m-8-8h16" />
+      </svg>
+      <TwistyCube key={sequence.scramble} puzzleSize="3x3" scramble={sequence.scramble}
+        moves={sequence.moves.slice(0,index).map(m => m.move)} onReadyChange={setReady} draggable
+        className="hero-cube" animationSpeed={recording ? 5 : 2} />
+    </div>
+    <figcaption>
+      <button className="icon-btn" aria-label={paused ? 'Play demonstration' : 'Pause demonstration'}
+        onClick={() => setPaused(p => !p)}>{paused ? <Play size={17} fill="currentColor" /> : <Pause size={17} />}</button>
+      <div className="showcase-info">
+        {recording ? <><span className="truncate">{recording.username} · Replay</span>
+          <strong className="digits">{formatMs(recording.timeMs)}s</strong></> :
+          <><span>3×3 demo</span><strong className="row">{finished ? <><Check size={14} /> Solved</> :
+            index ? 'Turn ' + sequence.moves[index-1]?.move : 'Inspect'}</strong></>}
+        <div className="showcase-track"><div style={{ width: (100 * index / sequence.moves.length) + '%' }} /></div>
+      </div>
+      <button className="icon-btn" aria-label="Restart demonstration" onClick={() => { setIndex(0); setPaused(false); }}>
+        <RotateCcw size={17} />
+      </button>
+    </figcaption>
+  </figure>;
+}
+
+const steps = [
+  { Icon: Swords, title: 'Find a rival', description: 'Challenge a friend or search for a player near your rating.' },
+  { Icon: Timer, title: 'Win the solve', description: 'Inspect for up to 15 seconds. Turn a face to start. The faster solve takes the round.' },
+  { Icon: Trophy, title: 'Take the match', description: 'Win ' + WINS_NEEDED + ' rounds, see your rating change, then rematch or find a new rival.' },
 ];
 
 export default function HomePage() {
-  const { user } = useAuthStore();
-  const [playerCount, setPlayerCount] = useState<number | null>(null);
-
-  useEffect(() => {
-    leaderboardApi
-      .getGlobal(1, 1)
-      .then((res) => setPlayerCount(res.total))
-      .catch(() => setPlayerCount(null));
-  }, []);
-
-  const primaryCta = user
-    ? { href: '/dashboard', label: 'Play Now' }
-    : { href: '/login', label: 'Start Racing' };
-
-  return (
-    <main className="min-h-screen">
-      {/* Nav */}
-      <nav className="max-w-6xl mx-auto flex items-center justify-between px-6 py-5">
-        <Link href="/" className="text-2xl font-bold">
-          <span className="text-blue-500">Plus</span>
-          <span className="text-yellow-500">2</span>
-        </Link>
-        <div className="flex items-center gap-5">
-          <Link href="/leaderboard" className="text-gray-400 hover:text-white text-sm">
-            Leaderboard
-          </Link>
-          <Link href="/zen" className="text-gray-400 hover:text-white text-sm">
-            Zen
-          </Link>
-          <Link href={primaryCta.href} className="btn btn-primary px-4 py-2 text-sm">
-            {user ? 'Play Now' : 'Login'}
-          </Link>
-        </div>
-      </nav>
-
-      {/* Hero */}
-      <section className="max-w-6xl mx-auto px-6 pt-10 pb-16 grid md:grid-cols-2 gap-10 items-center">
-        <div>
-          <h1 className="text-5xl md:text-6xl font-bold leading-tight mb-5">
-            Sim cubing,
-            <br />
-            <span className="text-blue-500">head</span> to <span className="text-yellow-500">head</span>.
-          </h1>
-          <p className="text-lg text-gray-400 mb-8 max-w-md">
-            Race live opponents on a virtual cube. Climb the ranks.
-          </p>
-          <div className="flex flex-wrap gap-3 mb-6">
-            <Link href={primaryCta.href} className="btn btn-primary text-lg px-7 py-3">
-              {primaryCta.label}
+  const { _hasHydrated, user } = useAuthStore();
+  const player = _hasHydrated && user;
+  const count = useResource('players', () => leaderboardApi.getGlobal(1,1)).data?.total;
+  return <>
+    <SiteNav />
+    <main className="wrap home">
+      <section className="home-hero">
+        <div className="hero-copy">
+          <div className="row overline accent"><span className="fast-mark" /> Virtual speedcubing</div>
+          <h1>One scramble.<br /><span>Two cubers.</span></h1>
+          <p>Race a live opponent on a virtual 3×3. The faster solve wins the round. First to three takes the match.</p>
+          <div className="row hero-actions">
+            <Link className="btn btn-primary btn-lg" href={player ? '/dashboard' : '/zen?lesson=1'}>
+              {player ? 'Go to Play' : 'Try three turns'} <ArrowRight size={19} />
             </Link>
-            <Link href="/zen" className="btn btn-secondary text-lg px-7 py-3">
-              Try the cube first
+            <Link className="btn btn-secondary btn-lg" href={player ? '/zen' : '/login'}>
+              {player ? 'Practice' : 'Sign in to race'}
             </Link>
           </div>
-          <p className="text-sm text-gray-500">
-            Free · keyboard-driven · no cube required
-            {playerCount !== null && playerCount > 0 && (
-              <> · {playerCount.toLocaleString()} ranked cuber{playerCount === 1 ? '' : 's'}</>
-            )}
-          </p>
-        </div>
-
-        <HeroCube />
-      </section>
-
-      {/* Features */}
-      <section className="max-w-6xl mx-auto px-6 pb-16">
-        <div className="grid md:grid-cols-3 gap-6">
-          {FEATURES.map((f) => (
-            <div key={f.title} className="card">
-              <div className="text-blue-400 mb-3">{ICONS[f.icon]}</div>
-              <h3 className="text-lg font-semibold mb-2">{f.title}</h3>
-              <p className="text-gray-400 text-sm leading-relaxed">{f.body}</p>
-            </div>
-          ))}
-        </div>
-        <p className="text-center text-sm text-gray-500 mt-6">
-          Plus friend challenges, full replays, chat, and progress charts.
-        </p>
-      </section>
-
-      {/* League ladder */}
-      <section className="max-w-6xl mx-auto px-6 pb-16 text-center">
-        <div className="flex flex-wrap justify-center items-center gap-2">
-          {LEAGUE_TIERS.map((tier, i) => (
-            <span key={tier} className="flex items-center gap-2">
-              <LeagueBadge league={tier} size="md" />
-              {i < LEAGUE_TIERS.length - 1 && <span className="text-gray-600">→</span>}
-            </span>
-          ))}
-        </div>
-      </section>
-
-      {/* Closing CTA */}
-      <section className="max-w-6xl mx-auto px-6 pb-20 text-center">
-        <h2 className="text-2xl font-bold mb-4">The clock is running.</h2>
-        <Link href={primaryCta.href} className="btn btn-primary text-lg px-8 py-3">
-          {primaryCta.label}
-        </Link>
-      </section>
-
-      {/* Footer */}
-      <footer className="border-t border-gray-800">
-        <div className="max-w-6xl mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-sm text-gray-500">
-          <span>
-            <span className="text-blue-500 font-bold">Plus</span>
-            <span className="text-yellow-500 font-bold">2</span> — virtual cube racing
-          </span>
-          <div className="flex gap-5">
-            <Link href="/leaderboard" className="hover:text-white">Leaderboard</Link>
-            <Link href="/zen" className="hover:text-white">Zen</Link>
-            <Link href="/login" className="hover:text-white">Login</Link>
+          <div className="row hero-note"><Keyboard size={17} /><Smartphone size={15} />
+            <span>Keyboard or touch · No physical cube needed</span>
           </div>
         </div>
-      </footer>
+        <ShowcaseCube />
+      </section>
+      <section className="how-to-play">
+        <div className="spread">
+          <h2>How to race</h2>
+          <Link className="text-link" href="/zen?lesson=1">Learn the controls <ChevronRight size={15} /></Link>
+        </div>
+        <ol className="race-steps">
+          {steps.map(({ Icon, title, description }, i) => <li key={title}>
+            <div className="spread"><Icon size={26} strokeWidth={1.8} /><span className="overline">0{i+1}</span></div>
+            <h3>{title}</h3>
+            <p>{description}</p>
+          </li>)}
+        </ol>
+        <p className="home-note">No live player after {RANKED_HUMAN_WAIT_MS / 1000} seconds? We’ll look for a recorded opponent.
+          In a ghost race, play every scramble. Whoever wins more rounds wins the race.</p>
+      </section>
+      <div className="spread home-ranks">
+        <div className="row"><Trophy size={22} /><strong>{count ? count.toLocaleString() + (count === 1 ? ' ranked cuber' : ' ranked cubers') : 'Ranked races'}</strong></div>
+        <Link href="/leaderboard" className="text-link">Leaderboard <ArrowUpRight size={16} /></Link>
+      </div>
     </main>
-  );
+    <footer className="wrap site-foot spread"><Brand /><div className="row">
+      <Link href="/zen">Practice</Link><Link href={player ? '/dashboard' : '/login'}>{player ? 'Play' : 'Sign in'}</Link>
+    </div></footer>
+  </>;
 }

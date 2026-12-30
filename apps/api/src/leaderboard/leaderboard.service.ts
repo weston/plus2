@@ -216,7 +216,7 @@ export class LeaderboardService {
        FROM solo_solves ss
        JOIN solo_sessions s ON s.id = ss.session_id
        JOIN users u ON u.id = s.user_id
-       WHERE ss.status = 'completed' AND ss.time_ms IS NOT NULL
+       WHERE s.status = 'completed' AND ss.status = 'completed' AND ss.time_ms IS NOT NULL
          AND ss.time_ms BETWEEN 3000 AND 90000 AND ss.move_count >= 16
        ORDER BY RANDOM() LIMIT 1`,
     );
