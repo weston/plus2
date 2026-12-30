@@ -586,6 +586,26 @@ export class MatchesService {
   ): Promise<{ matches: Match[]; total: number }> {
     const [matches, total] = await this.matchRepository.findAndCount({
       where: [{ player1Id: userId }, { player2Id: userId }],
+      // History only needs display identities. Avoid loading account data into
+      // either the public profile or the signed-in player's history query.
+      select: {
+        id: true,
+        puzzleSize: true,
+        player1Id: true,
+        player2Id: true,
+        player1: { id: true, username: true },
+        player2: { id: true, username: true },
+        player1Score: true,
+        player2Score: true,
+        player1MmrBefore: true,
+        player1MmrAfter: true,
+        player2MmrBefore: true,
+        player2MmrAfter: true,
+        winnerId: true,
+        status: true,
+        createdAt: true,
+        endedAt: true,
+      },
       relations: ['player1', 'player2'],
       order: { createdAt: 'DESC' },
       skip: (Math.max(1, Math.floor(page) || 1) - 1) * limit,

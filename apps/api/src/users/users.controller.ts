@@ -231,7 +231,39 @@ export class UsersController {
     @Param('id') id: string,
     @Query('page') page = 1,
   ) {
-    return this.matchesService.getUserMatches(id, this.parsePage(page), 20);
+    const { matches, total } = await this.matchesService.getUserMatches(
+      id,
+      this.parsePage(page),
+      20,
+    );
+
+    // The public profile only needs a player's display identity.
+    // Keep this response independent of fields added to the database entities.
+    return {
+      matches: matches.map((match) => ({
+        id: match.id,
+        puzzleSize: match.puzzleSize,
+        player1: {
+          id: match.player1Id,
+          username: match.player1?.username ?? 'Unknown',
+        },
+        player2: {
+          id: match.player2Id,
+          username: match.player2?.username ?? 'Unknown',
+        },
+        player1Score: match.player1Score,
+        player2Score: match.player2Score,
+        player1MmrBefore: match.player1MmrBefore,
+        player1MmrAfter: match.player1MmrAfter,
+        player2MmrBefore: match.player2MmrBefore,
+        player2MmrAfter: match.player2MmrAfter,
+        winnerId: match.winnerId,
+        status: match.status,
+        createdAt: match.createdAt,
+        endedAt: match.endedAt,
+      })),
+      total,
+    };
   }
 
   @Get(':id/mmr-history')
