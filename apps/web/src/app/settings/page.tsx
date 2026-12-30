@@ -1,13 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { SiteNav } from '@/components/SiteNav';
 import { useAuthStore } from '@/stores/auth';
 import { DEFAULT_CUBE_COLORS, editCubePreferences, useCubePrefs } from '@/stores/cubePrefs';
 import { TwistyCube } from '@/components/TwistyCube';
 import { authApi, keybindingsApi, usersApi } from '@/lib/api';
-import { ALL_MOVES, DEFAULT_KEYBINDINGS } from '@plus2/shared';
+import { ALL_MOVES } from '@plus2/shared';
 import { CountryFlag, COUNTRIES } from '@/components/CountryFlag';
 
 type SettingsTab = 'controls' | 'appearance' | 'account';
@@ -104,7 +104,7 @@ function Settings() {
     return () => { active = false; };
   }, [accessToken, refresh]);
 
-  const handleKeyCapture = (e: KeyboardEvent) => {
+  const handleKeyCapture = useCallback((e: KeyboardEvent) => {
     if (!editingMove || !activeProfile) return;
 
     e.preventDefault();
@@ -134,7 +134,7 @@ function Settings() {
     setActiveProfile({ ...activeProfile, bindings: newBindings });
     setEditingMove(null);
     setMessage('');
-  };
+  }, [editingMove, activeProfile]);
 
   // Reverse lookup: which key currently maps to this move (bindings is key->move).
   const keyForMove = (move: string): string | null => {
@@ -148,7 +148,7 @@ function Settings() {
       window.addEventListener('keydown', handleKeyCapture);
       return () => window.removeEventListener('keydown', handleKeyCapture);
     }
-  }, [editingMove, activeProfile]);
+  }, [editingMove, handleKeyCapture]);
 
   const saveBindings = async () => {
     if (!activeProfile || !accessToken) return;

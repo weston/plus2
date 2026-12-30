@@ -1,8 +1,8 @@
 'use client';
 
 import { create } from 'zustand';
-import { persist, createJSONStorage } from 'zustand/middleware';
-import type { User, LeagueTier } from '@plus2/shared';
+import { persist } from 'zustand/middleware';
+import type { User } from '@plus2/shared';
 import { useGameStore } from './game';
 import { useChallengeStore } from './challenge';
 import { useChatStore } from './chatroom';

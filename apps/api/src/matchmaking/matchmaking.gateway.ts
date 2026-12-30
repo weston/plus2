@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { Server, Socket } from 'socket.io';
 import { JwtService } from '@nestjs/jwt';
 import { forwardRef, Inject, Optional } from '@nestjs/common';
-import { MatchmakingService, QueueEntry, Challenge } from './matchmaking.service';
+import { MatchmakingService, QueueEntry } from './matchmaking.service';
 import { MatchesService } from '../matches/matches.service';
 import { SoloService } from '../solo/solo.service';
 import { ChatService, CHAT_MAX_LENGTH } from '../chat/chat.service';

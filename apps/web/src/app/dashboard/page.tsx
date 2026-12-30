@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { ArrowRight, ArrowUpRight, Box, ChevronRight, CircleDot, Ghost, History, LoaderCircle,
+import { ArrowUpRight, Box, ChevronRight, CircleDot, Ghost, History, LoaderCircle,
   Play, Radio, Timer, Trophy, Users, X } from 'lucide-react';
 import { RANKED_HUMAN_WAIT_MS, WINS_NEEDED, type LeagueTier } from '@plus2/shared';
 import { useAuthStore } from '@/stores/auth';
