@@ -33,6 +33,7 @@ yarn-error.log*
 *.log
 
 # Testing
+/.plus2-test-*/
 coverage/
 .nyc_output/
 

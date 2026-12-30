@@ -68,7 +68,8 @@ async function bootstrap() {
   });
 
   const port = process.env.PORT || 3001;
-  await app.listen(port);
+  if (process.env.BIND_HOST) await app.listen(port, process.env.BIND_HOST);
+  else await app.listen(port);
   console.log(`🚀 Plus2 API running on http://localhost:${port}`);
 }
 
