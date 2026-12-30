@@ -1,3 +1,4 @@
+import { pageNumber, pageLimit } from '../pagination';
 import { Controller, Get, Param, Query } from '@nestjs/common';
 import { LeaderboardService } from './leaderboard.service';
 import { PuzzleSize, LeagueTier, PUZZLE_SIZES, LEAGUE_TIERS } from '@plus2/shared';
@@ -12,21 +13,23 @@ export class LeaderboardController {
     @Query('limit') limit = 50,
     @Query('league') league?: LeagueTier,
   ) {
+    page = pageNumber(page);
+    limit = pageLimit(limit, 50);
     if (league && !LEAGUE_TIERS.includes(league)) {
       league = undefined;
     }
 
     const { entries, total } = await this.leaderboardService.getGlobalLeaderboard(
-      Number(page),
-      Math.min(Number(limit), 100),
+      page,
+      limit,
       league,
     );
 
     return {
       entries,
       total,
-      page: Number(page),
-      pageSize: Math.min(Number(limit), 100),
+      page,
+      pageSize: limit,
     };
   }
 
@@ -49,22 +52,24 @@ export class LeaderboardController {
       return { error: 'Invalid puzzle size' };
     }
 
+    page = pageNumber(page);
+    limit = pageLimit(limit, 50);
     if (league && !LEAGUE_TIERS.includes(league)) {
       league = undefined;
     }
 
     const { entries, total } = await this.leaderboardService.getPuzzleLeaderboard(
       puzzleSize,
-      Number(page),
-      Math.min(Number(limit), 100),
+      page,
+      limit,
       league,
     );
 
     return {
       entries,
       total,
-      page: Number(page),
-      pageSize: Math.min(Number(limit), 100),
+      page,
+      pageSize: limit,
       puzzleSize,
     };
   }

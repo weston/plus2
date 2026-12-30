@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { isUniqueViolation, writeTransaction } from '../database/write';
 import { In, Repository } from 'typeorm';
 import { User } from './user.entity';
 import { UserPuzzleStats } from './user-puzzle-stats.entity';
@@ -7,7 +8,7 @@ import { Match } from '../matches/match.entity';
 import { Solve } from '../matches/solve.entity';
 import { SoloSession } from '../solo/solo-session.entity';
 import { SoloSolve } from '../solo/solo-solve.entity';
-import { PuzzleSize, MatchStatus, getLeagueFromRating, calculateRatingChange } from '@plus2/shared';
+import { PuzzleSize, MatchStatus, getLeagueFromRating, calculateRatingChange, STARTING_MMR } from '@plus2/shared';
 
 @Injectable()
 export class UsersService {
@@ -125,7 +126,12 @@ export class UsersService {
       throw new ConflictException('Username already taken');
     }
 
-    await this.userRepository.update(userId, { username });
+    try {
+      await this.userRepository.update(userId, { username });
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new ConflictException('Username already taken');
+      throw error;
+    }
     return this.findById(userId);
   }
 
@@ -138,6 +144,7 @@ export class UsersService {
       stats = this.statsRepository.create({
         userId,
         puzzleSize,
+        league: getLeagueFromRating(STARTING_MMR),
       });
       await this.statsRepository.save(stats);
     }
@@ -243,7 +250,9 @@ export class UsersService {
   private async updateGlobalMmr(userId: string) {
     const allStats = await this.statsRepository.find({ where: { userId } });
     if (allStats.length === 0) return; // no per-puzzle stats yet; nothing to roll up
-    const maxMmr = Math.max(...allStats.map((s) => s.mmr));
+    const played = allStats.filter((s) => s.gamesPlayed > 0);
+    if (!played.length) return;
+    const maxMmr = Math.max(...played.map((s) => s.mmr));
     const globalLeague = getLeagueFromRating(maxMmr);
 
     await this.userRepository.update(userId, {
@@ -272,18 +281,18 @@ export class UsersService {
         throw new BadRequestException('Invalid logo URL');
       }
     }
-    const user = await this.findById(userId);
-    // The validated DTO instance carries ALL declared fields as own
-    // properties — absent ones as `undefined` (ES2022 class-field semantics).
-    // Spreading it raw clobbered every unsent setting: changing one color
-    // wiped animationSpeed, changing speed wiped colors. Only merge keys the
-    // client actually sent (null is a real value — e.g. cubeLogo removal).
-    const updates = Object.fromEntries(
-      Object.entries(preferences).filter(([, v]) => v !== undefined),
-    );
-    const merged = { ...user.preferences, ...updates };
-    await this.userRepository.update(userId, { preferences: merged });
-    return merged;
+    // Unsent class fields are undefined. A null logo is an explicit removal.
+    const updates = Object.fromEntries(Object.entries(preferences).filter(([, v]) => v !== undefined));
+    return writeTransaction(this.userRepository.manager, async tx => {
+      const user = await tx.findOne(User, {
+        where: { id: userId },
+        lock: tx.connection.options.type === 'postgres' ? { mode: 'pessimistic_write' } : undefined,
+      });
+      if (!user) throw new NotFoundException('User not found');
+      const merged = { ...user.preferences, ...updates };
+      await tx.update(User, userId, { preferences: merged });
+      return merged;
+    });
   }
 
   /**
@@ -431,10 +440,6 @@ export class UsersService {
       await this.statsRepository.save(stats);
     }
 
-    // Also update global MMR on user entity
-    const user = await this.findById(userId);
-    user.mmr = newMmr;
-    user.league = getLeagueFromRating(newMmr);
-    await this.userRepository.save(user);
+    await this.updateGlobalMmr(userId);
   }
 }

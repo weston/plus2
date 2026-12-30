@@ -1,3 +1,4 @@
+import { pageNumber, pageLimit } from '../pagination';
 import {
   Controller,
   Get,
@@ -29,10 +30,12 @@ export class MatchesController {
     @Query('page') page = 1,
     @Query('limit') limit = 20,
   ) {
+    page = pageNumber(page);
+    limit = pageLimit(limit, 20);
     const { matches, total } = await this.matchesService.getUserMatches(
       req.user.id,
-      Number(page),
-      Number(limit),
+      page,
+      limit,
     );
 
     return {
@@ -59,8 +62,8 @@ export class MatchesController {
         endedAt: m.endedAt,
       })),
       total,
-      page: Number(page),
-      pageSize: Number(limit),
+      page,
+      pageSize: limit,
     };
   }
 
@@ -71,14 +74,16 @@ export class MatchesController {
     @Query('page') page = 1,
     @Query('limit') limit = 20,
   ) {
+    page = pageNumber(page);
+    limit = pageLimit(limit, 20);
     if (!this.soloService) {
-      return { races: [], total: 0, page: Number(page), pageSize: Number(limit) };
+      return { races: [], total: 0, page, pageSize: limit };
     }
 
     const { races, total } = await this.soloService.getUserGhostRaces(
       req.user.id,
-      Number(page),
-      Number(limit),
+      page,
+      limit,
     );
 
     return {
@@ -99,8 +104,8 @@ export class MatchesController {
         createdAt: r.createdAt,
       })),
       total,
-      page: Number(page),
-      pageSize: Number(limit),
+      page,
+      pageSize: limit,
     };
   }
 

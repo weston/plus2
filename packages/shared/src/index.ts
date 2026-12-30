@@ -26,6 +26,8 @@ export type SolveStatus = (typeof SOLVE_STATUSES)[number];
 // LEAGUE THRESHOLDS
 // =============================================================================
 
+export const STARTING_MMR = 1000;
+
 export const LEAGUE_THRESHOLDS: Record<LeagueTier, number> = {
   bronze: 0,
   silver: 900,

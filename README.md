@@ -22,65 +22,35 @@ A real-time competitive Rubik's cube racing platform with matchmaking, ELO/MMR r
 
 ### Prerequisites
 
-- Node.js 18+
-- Docker & Docker Compose (for PostgreSQL)
-- npm or yarn
+Use Node.js 22 and npm. Docker Compose is optional for local PostgreSQL.
 
-### 1. Clone and Install
+### Install and configure
 
 ```bash
-cd plus2
-npm install
-```
-
-### 2. Start Database
-
-```bash
-docker-compose up -d
-```
-
-This starts:
-- PostgreSQL on port 5432
-- Redis on port 6379 (optional, for future scaling)
-
-### 3. Configure Environment
-
-```bash
-# API configuration
+npm ci
 cp apps/api/.env.example apps/api/.env
-
-# Web configuration
 cp apps/web/.env.local.example apps/web/.env.local
+npm run build -w @plus2/shared
 ```
 
-Edit `apps/api/.env` if needed (defaults work for local development).
+Choose one local database before starting the API.
 
-### 4. Build Shared Package
+- **PostgreSQL** matches the example configuration. Start it with `docker compose up -d postgres`. Leave `DB_TYPE=postgres` in `apps/api/.env`.
+- **SQLite** needs no server. Set `DB_TYPE=sqlite` and `DB_DATABASE=plus2.db` in `apps/api/.env`. Without an environment file the API defaults to SQLite.
 
-```bash
-npm run build -w packages/shared
-```
+Both drivers run migrations at startup. Switching databases does not transfer accounts. To run the migrations manually use `npm run db:migrate`. The optional `npm run db:seed` restores missing puzzle statistics and key profiles on local accounts. It creates no sign-in credentials.
 
-### 5. Start Development Servers
-
-```bash
-# In one terminal - start API
-npm run dev:api
-
-# In another terminal - start web
-npm run dev:web
-```
-
-Or run both together:
+### Start the app
 
 ```bash
 npm run dev
 ```
 
-### 6. Access the App
+Open [the web app](http://localhost:3000). The [API health check](http://localhost:3001/health) should report `ok`. The web development server offers local email registration and login on a loopback API. Google and WCA require the provider configuration in [the sign-in guide](SSO_WCA_SETUP.md).
 
-- **Web App**: http://localhost:3000
-- **API**: http://localhost:3001
+### Upgrade checks
+
+Back up data before applying migrations. Check case-insensitive username collisions and duplicate reports by the same reporter for the same match or ghost session. The account migration stops if these require manual review. It keeps the newest active key profile when more than one is active and preserves every profile's bindings.
 
 ## Project Structure
 

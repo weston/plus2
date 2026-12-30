@@ -7,11 +7,12 @@ import {
   OneToMany,
   Index,
 } from 'typeorm';
-import { LeagueTier } from '@plus2/shared';
+import { LeagueTier, STARTING_MMR, getLeagueFromRating } from '@plus2/shared';
 import { UserPuzzleStats } from './user-puzzle-stats.entity';
 import { KeybindingProfile } from '../keybindings/keybinding-profile.entity';
 
 @Entity('users')
+@Index('uq_users_username_lower', { synchronize: false })
 export class User {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -29,11 +30,11 @@ export class User {
   @Column({ name: 'password_hash', type: 'varchar', length: 255, nullable: true })
   passwordHash: string | null;
 
-  @Column({ default: 1000 })
+  @Column({ default: STARTING_MMR })
   @Index()
   mmr: number;
 
-  @Column({ type: 'varchar', length: 20, default: 'bronze' })
+  @Column({ type: 'varchar', length: 20, default: getLeagueFromRating(STARTING_MMR) })
   @Index()
   league: LeagueTier;
 

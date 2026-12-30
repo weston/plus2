@@ -11,6 +11,7 @@ import {
 import { User } from '../users/user.entity';
 
 @Entity('keybinding_profiles')
+@Index('uq_profile_active', ['userId'], { unique: true, where: '"is_active" = true' })
 export class KeybindingProfile {
   @PrimaryGeneratedColumn('uuid')
   id: string;

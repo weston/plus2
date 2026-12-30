@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { writeTransaction } from '../database/write';
+import { User } from '../users/user.entity';
 import { KeybindingProfile } from './keybinding-profile.entity';
 import { DEFAULT_KEYBINDINGS } from '@plus2/shared';
 
@@ -80,19 +82,21 @@ export class KeybindingsService {
   }
 
   async activateProfile(userId: string, profileId: string): Promise<KeybindingProfile> {
-    const profile = await this.profileRepository.findOne({
-      where: { id: profileId, userId },
+    return writeTransaction(this.profileRepository.manager, async tx => {
+      // Lock a stable row even if the account has no active profile yet.
+      if (tx.connection.options.type === 'postgres') {
+        await tx.findOneOrFail(User, {
+          select: { id: true }, where: { id: userId }, lock: { mode: 'pessimistic_write' },
+        });
+      }
+      const profiles = tx.getRepository(KeybindingProfile);
+      const profile = await profiles.findOneBy({ id: profileId, userId });
+      if (!profile) throw new NotFoundException('Profile not found');
+      await profiles.update({ userId, isActive: true }, { isActive: false });
+      const result = await profiles.update({ userId, id: profileId }, { isActive: true });
+      if (!result.affected) throw new NotFoundException('Profile not found');
+      return { ...profile, isActive: true };
     });
-    if (!profile) {
-      throw new NotFoundException('Profile not found');
-    }
-
-    // Deactivate all other profiles
-    await this.profileRepository.update({ userId }, { isActive: false });
-
-    // Activate this one
-    profile.isActive = true;
-    return this.profileRepository.save(profile);
   }
 
   async resetToDefaults(userId: string, profileId: string): Promise<KeybindingProfile> {

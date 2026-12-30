@@ -1,3 +1,4 @@
+import { pageNumber } from '../pagination';
 import {
   Controller,
   Get,
@@ -96,6 +97,11 @@ export class UsersController {
     return this.usersService.getProfile(id);
   }
 
+  @Get('profile/:username')
+  async getProfileByUsername(@Param('username') username: string) {
+    return this.usersService.getProfileByUsername(username);
+  }
+
   @Get(':id/stats')
   async getUserStats(@Param('id') id: string) {
     const profile = await this.usersService.getProfile(id);
@@ -144,11 +150,6 @@ export class UsersController {
     @Body() dto: UpdateCountryDto,
   ) {
     return this.usersService.updateCountry(req.user.id, dto.country);
-  }
-
-  @Get('profile/:username')
-  async getProfileByUsername(@Param('username') username: string) {
-    return this.usersService.getProfileByUsername(username);
   }
 
   // Public WCA records proxy (no auth / no creds needed — the WCA persons API is
@@ -219,13 +220,6 @@ export class UsersController {
     }
   }
 
-  // Coerce a query `page` into a positive integer (default 1); rejects NaN,
-  // fractions, zero and negatives.
-  private parsePage(page: unknown): number {
-    const n = Math.floor(Number(page));
-    return Number.isFinite(n) && n >= 1 ? n : 1;
-  }
-
   @Get(':id/matches')
   async getUserMatches(
     @Param('id') id: string,
@@ -233,7 +227,7 @@ export class UsersController {
   ) {
     const { matches, total } = await this.matchesService.getUserMatches(
       id,
-      this.parsePage(page),
+      pageNumber(page),
       20,
     );
 
@@ -300,7 +294,7 @@ export class UsersController {
     // To produce the correct combined page sorted by date, fetch the top
     // (page * pageSize) most-recent rows from each source — that's guaranteed to
     // contain the combined page's items — then merge, sort, and slice below.
-    const pageNum = this.parsePage(page);
+    const pageNum = pageNumber(page);
     const pageSize = 20;
     const needed = pageNum * pageSize;
 

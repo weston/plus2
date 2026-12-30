@@ -7,6 +7,8 @@ export type ReportStatus = 'pending' | 'confirmed_cheating' | 'clean' | 'dismiss
  * from a live match or a ghost race. Audited manually by admins.
  */
 @Entity('reports')
+@Index('uq_reports_match', ['reporterId', 'matchId'], { unique: true })
+@Index('uq_reports_ghost', ['reporterId', 'ghostSessionId'], { unique: true })
 export class Report {
   @PrimaryColumn({ type: 'varchar', length: 36 })
   id: string;

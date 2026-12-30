@@ -1,6 +1,7 @@
 import { Injectable, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { isUniqueViolation } from '../database/write';
 import { v4 as uuidv4 } from 'uuid';
 import { Report, ReportStatus } from './report.entity';
 import { User } from '../users/user.entity';
@@ -82,12 +83,17 @@ export class ReportsService {
       reporterId,
       reportedUserId: data.reportedUserId,
       contextType: data.contextType,
-      matchId: data.matchId ?? null,
-      ghostSessionId: data.ghostSessionId ?? null,
+      matchId: data.contextType === 'match' ? data.matchId! : null,
+      ghostSessionId: data.contextType === 'ghost' ? data.ghostSessionId! : null,
       reason: (data.reason || '').trim().slice(0, 500) || null,
       status: 'pending',
     });
-    await this.reportRepository.save(report);
+    try {
+      await this.reportRepository.insert(report);
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new BadRequestException('You already reported this');
+      throw error;
+    }
     return { id: report.id };
   }
 
@@ -95,8 +101,8 @@ export class ReportsService {
   async listReports(status?: ReportStatus) {
     const qb = this.reportRepository
       .createQueryBuilder('r')
-      .leftJoin(User, 'reported', 'reported.id = r.reported_user_id')
-      .leftJoin(User, 'reporter', 'reporter.id = r.reporter_id')
+      .leftJoin(User, 'reported', 'CAST(reported.id AS varchar) = r.reported_user_id')
+      .leftJoin(User, 'reporter', 'CAST(reporter.id AS varchar) = r.reporter_id')
       .select([
         'r.id AS id',
         'r.context_type AS "contextType"',
@@ -126,7 +132,12 @@ export class ReportsService {
     report.status = status;
     report.reviewedBy = status === 'pending' ? null : adminId;
     report.reviewedAt = status === 'pending' ? null : new Date();
-    await this.reportRepository.save(report);
+    try {
+      await this.reportRepository.insert(report);
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new BadRequestException('You already reported this');
+      throw error;
+    }
     return { id: report.id, status: report.status };
   }
 

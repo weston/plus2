@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
+import { isUniqueViolation, writeTransaction } from '../database/write';
 import { Repository } from 'typeorm';
 import { randomUUID } from 'crypto';
 import * as bcrypt from 'bcrypt';
@@ -13,7 +14,9 @@ import { User } from '../users/user.entity';
 import { UserPuzzleStats } from '../users/user-puzzle-stats.entity';
 import { KeybindingProfile } from '../keybindings/keybinding-profile.entity';
 import { RegisterDto, LoginDto } from './auth.dto';
-import { DEFAULT_KEYBINDINGS, PUZZLE_SIZES } from '@plus2/shared';
+import { DEFAULT_KEYBINDINGS, PUZZLE_SIZES, STARTING_MMR, getLeagueFromRating } from '@plus2/shared';
+
+const startingLeague = getLeagueFromRating(STARTING_MMR);
 
 export interface JwtPayload {
   sub: string;
@@ -66,15 +69,15 @@ export class AuthService {
     // constraint surfaces as a ConflictException rather than a raw 500.
     let user: User;
     try {
-      user = await this.userRepository.manager.transaction(async (manager) => {
+      user = await writeTransaction(this.userRepository.manager, async (manager) => {
         const created = await manager.save(
-          manager.create(User, { email, username: dto.username, passwordHash }),
+          manager.create(User, { email, username: dto.username, passwordHash, league: startingLeague }),
         );
 
         await Promise.all(
           PUZZLE_SIZES.map((size) =>
             manager.save(
-              manager.create(UserPuzzleStats, { userId: created.id, puzzleSize: size }),
+              manager.create(UserPuzzleStats, { userId: created.id, puzzleSize: size, league: startingLeague }),
             ),
           ),
         );
@@ -90,9 +93,8 @@ export class AuthService {
 
         return created;
       });
-    } catch (err: any) {
-      // Postgres unique_violation = 23505; sqlite/better-sqlite3 reports SQLITE_CONSTRAINT
-      if (err?.code === '23505' || /unique/i.test(err?.message ?? '')) {
+    } catch (err) {
+      if (isUniqueViolation(err)) {
         throw new ConflictException('Email or username already taken');
       }
       throw err;
@@ -236,11 +238,12 @@ export class AuthService {
     // 3. Brand new account (with default stats + keybindings)
     if (!user) {
       const username = await this.generateUniqueUsername(params.name || email.split('@')[0]);
-      user = await this.userRepository.manager.transaction(async (manager) => {
+      user = await writeTransaction(this.userRepository.manager, async (manager) => {
         const created = await manager.save(
           manager.create(User, {
             email,
             username,
+            league: startingLeague,
             passwordHash: null,
             googleId: params.provider === 'google' ? params.oauthId : null,
             wcaOauthId: params.provider === 'wca' ? params.oauthId : null,
@@ -251,7 +254,7 @@ export class AuthService {
         );
         await Promise.all(
           PUZZLE_SIZES.map((size) =>
-            manager.save(manager.create(UserPuzzleStats, { userId: created.id, puzzleSize: size })),
+            manager.save(manager.create(UserPuzzleStats, { userId: created.id, puzzleSize: size, league: startingLeague })),
           ),
         );
         await manager.save(
@@ -263,6 +266,9 @@ export class AuthService {
           }),
         );
         return created;
+      }).catch(error => {
+        if (isUniqueViolation(error)) throw new ConflictException('Account already exists. Please retry sign-in.');
+        throw error;
       });
     }
 

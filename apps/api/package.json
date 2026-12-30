@@ -11,8 +11,12 @@
     "migration:generate": "typeorm migration:generate -d dist/database/data-source.js",
     "migration:run": "typeorm migration:run -d dist/database/data-source.js",
     "migration:revert": "typeorm migration:revert -d dist/database/data-source.js",
-    "seed": "ts-node src/database/seed.ts",
-    "db:reset": "ts-node src/database/reset-db.ts"
+    "seed": "node dist/database/seed.js",
+    "db:reset": "ts-node src/database/reset-db.ts",
+    "premigration:run": "npm run build -w @plus2/shared && npm run build",
+    "preseed": "npm run build -w @plus2/shared && npm run build",
+    "premigration:generate": "npm run build -w @plus2/shared && npm run build",
+    "premigration:revert": "npm run build -w @plus2/shared && npm run build"
   },
   "dependencies": {
     "@nestjs/common": "^10.3.0",

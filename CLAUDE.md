@@ -42,20 +42,11 @@ npm run db:reset -w apps/api       # reset DB
 npm run migration:run -w apps/api  # run migrations against built dist/
 ```
 
-There is **no test suite yet** — README's `npm run test` targets don't exist. Verify
-changes by running the app.
+Run the local suite with `npm test`. Browser tests use the local production build.
 
 ## Database — reads as Postgres, defaults to SQLite
 
-Despite the README, docker-compose, and `.env.example` all describing PostgreSQL, the
-API **defaults to `better-sqlite3`** (a local `plus2.db` file). The choice is `DB_TYPE`
-in `app.module.ts` (`sqlite` default; `postgres` otherwise). You do **not** need Docker
-running for local dev. Postgres/docker-compose is for the production/AWS path.
-
-- `synchronize: true` in non-production (schema auto-syncs from entities), and
-  `migrationsRun: true` always — migrations in `apps/api/src/database/migrations/` run
-  on startup. Entities are discovered by the `**/*.entity.ts` glob per module.
-- SSL is auto-enabled for any non-localhost Postgres host.
+The API defaults to SQLite. The example environment file explicitly selects PostgreSQL to match Docker Compose. Both drivers use startup migrations, including a baseline schema for fresh databases. Changes to entities need a migration. Automatic schema synchronization is disabled to preserve expression indexes.
 
 ## Real-time architecture — one gateway
 

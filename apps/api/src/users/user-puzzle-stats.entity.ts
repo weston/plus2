@@ -9,7 +9,7 @@ import {
   Index,
   Unique,
 } from 'typeorm';
-import { PuzzleSize, LeagueTier } from '@plus2/shared';
+import { PuzzleSize, LeagueTier, STARTING_MMR, getLeagueFromRating } from '@plus2/shared';
 import { User } from './user.entity';
 
 @Entity('user_puzzle_stats')
@@ -29,10 +29,10 @@ export class UserPuzzleStats {
   @Column({ name: 'puzzle_size', type: 'varchar', length: 10 })
   puzzleSize: PuzzleSize;
 
-  @Column({ default: 1000 })
+  @Column({ default: STARTING_MMR })
   mmr: number;
 
-  @Column({ type: 'varchar', length: 20, default: 'bronze' })
+  @Column({ type: 'varchar', length: 20, default: getLeagueFromRating(STARTING_MMR) })
   league: LeagueTier;
 
   @Column({ name: 'games_played', default: 0 })
