@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { isUniqueViolation, writeTransaction } from '../database/write';
 import { EntityManager, In, Repository } from 'typeorm';
 import { User } from './user.entity';
+import { withHistoricalSolves } from './historical-solves';
 import { UserPuzzleStats } from './user-puzzle-stats.entity';
 import { Match } from '../matches/match.entity';
 import { Solve } from '../matches/solve.entity';
@@ -56,6 +57,11 @@ export class UsersService {
 
   async getProfile(userId: string) {
     const user = await this.findByIdWithStats(userId);
+    return this.publicProfile(user);
+  }
+
+  private async publicProfile(user: User) {
+    const stats = await withHistoricalSolves(this.statsRepository.manager, user.puzzleStats);
     // NOTE: isAdmin is intentionally NOT included here — this shape is served on
     // the guard-less public GET /users/:id. The authenticated self adds isAdmin
     // in the controller's getMe handler.
@@ -67,7 +73,7 @@ export class UsersService {
       country: user.country,
       wcaId: user.wcaId || null,
       createdAt: user.createdAt.toISOString(),
-      stats: user.puzzleStats.map((s) => ({
+      stats: stats.map((s) => ({
         id: s.id,
         puzzleSize: s.puzzleSize,
         mmr: s.mmr,
@@ -94,28 +100,7 @@ export class UsersService {
     if (!user) {
       throw new NotFoundException('User not found');
     }
-    return {
-      id: user.id,
-      username: user.username,
-      mmr: user.mmr,
-      league: user.league,
-      country: user.country,
-      wcaId: user.wcaId || null,
-      createdAt: user.createdAt.toISOString(),
-      stats: user.puzzleStats.map((s) => ({
-        id: s.id,
-        puzzleSize: s.puzzleSize,
-        mmr: s.mmr,
-        league: s.league,
-        gamesPlayed: s.gamesPlayed,
-        gamesWon: s.gamesWon,
-        solvesCompleted: s.solvesCompleted,
-        solvesWon: s.solvesWon,
-        bestTimeMs: s.bestTimeMs,
-        avgTimeMs: s.avgTimeMs,
-        isProvisional: s.isProvisional,
-      })),
-    };
+    return this.publicProfile(user);
   }
 
   async updateUsername(userId: string, username: string): Promise<User> {

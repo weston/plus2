@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
 import { User } from '../users/user.entity';
+import { withHistoricalSolves } from '../users/historical-solves';
 import { UserPuzzleStats } from '../users/user-puzzle-stats.entity';
 import { PuzzleSize, LeaderboardEntry, LeagueTier } from '@plus2/shared';
 
@@ -12,7 +13,7 @@ export class LeaderboardService {
     private userRepository: Repository<User>,
     @InjectRepository(UserPuzzleStats)
     private statsRepository: Repository<UserPuzzleStats>,
-      @InjectDataSource() private dataSource: DataSource,
+    @InjectDataSource() private dataSource: DataSource,
   ) {}
 
   async getGlobalLeaderboard(
@@ -70,7 +71,7 @@ export class LeaderboardService {
       : [];
 
     const statsMap = new Map<string, UserPuzzleStats[]>();
-    for (const stat of allStats) {
+    for (const stat of await withHistoricalSolves(this.dataSource.manager, allStats)) {
       if (!statsMap.has(stat.userId)) {
         statsMap.set(stat.userId, []);
       }
@@ -127,11 +128,12 @@ export class LeaderboardService {
       query = query.andWhere('stats.league = :league', { league });
     }
 
-    const [stats, total] = await query
+    const [stored, total] = await query
       .skip((safePage - 1) * limit)
       .take(limit)
       .getManyAndCount();
 
+    const stats = await withHistoricalSolves(this.dataSource.manager, stored);
     const entries: (LeaderboardEntry & { country?: string | null })[] = stats.map((stat, index) => ({
       rank: (safePage - 1) * limit + index + 1,
       userId: stat.user.id,

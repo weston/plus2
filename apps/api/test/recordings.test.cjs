@@ -232,3 +232,29 @@ dataTest('G03 | transport loss allows the same player to resume, without startin
   assert.ok(restored.messages.some(m => m.kind === 'recording_resumed'));
   assert.equal((await ctx.stats(b)).gamesPlayed, 0);
 });
+
+dataTest('R06 | older race times count once in both profile routes and both leaderboards', async ctx => {
+  const {b, users, gateway, stats, repo, board} = ctx;
+  const {id, state} = await (await ghostFixture(ctx))();
+  state.userTimes = [3000, null, 6000, null, 18000];
+  await gateway.finishGhostRace(id);
+  const read = async () => (await users.getProfile(b)).stats.find(s => s.puzzleSize === size);
+  assert.equal((await read()).solvesCompleted, 3);
+
+  // Recreate the pre-upgrade state. A live solve is in the counters and
+  // this ghost race has times in its own row but has no credit marker.
+  await repo.GhostRace.update({racerId: b}, {creditedSet: null});
+  await repo.UserPuzzleStats.update({userId: b, puzzleSize: size}, {
+    solvesCompleted: 1, solvesWon: 1, avgTimeMs: 9000, bestTimeMs: 9000,
+  });
+  const byName = await users.getProfileByUsername('testtwo');
+  for (const row of [await read(), byName.stats.find(s => s.puzzleSize === size), await read()]) {
+    assert.deepEqual([row.solvesCompleted, row.solvesWon, row.bestTimeMs, row.avgTimeMs],
+      [4, 3, 3000, 9000]);
+    assert.equal(row.gamesPlayed, 1);
+  }
+  assert.equal((await stats(b)).solvesCompleted, 1, 'reading a profile must not modify stored counters');
+  for (const table of [await board.getGlobalLeaderboard(), await board.getPuzzleLeaderboard(size)]) {
+    assert.equal(table.entries.find(row => row.userId === b).bestTimeMs, 3000);
+  }
+});
