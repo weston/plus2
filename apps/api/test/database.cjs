@@ -5,11 +5,11 @@ const { Client } = require('pg');
 
 // Tests never read the API's .env. The PostgreSQL suite owns one disposable,
 // randomly named local database per test. The default suite runs in memory.
-async function testDatabase(t) {
+async function testDatabase(t, {migrationsRun = true} = {}) {
   const options = {
     entities: [resolve(__dirname, '../dist/**/*.entity.js')],
     migrations: [resolve(__dirname, '../dist/database/migrations/*.js')],
-    migrationsRun: true,
+    migrationsRun,
   };
   let db;
   if (process.env.PLUS2_TEST_POSTGRES === '1') {
