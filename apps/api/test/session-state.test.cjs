@@ -18,7 +18,12 @@ function fixture(status) {
     logout() {Object.assign(this, {user: null, accessToken: null, refreshToken: null});},
   };
   const store = {getState: () => state, setState: data => Object.assign(state, data)};
-  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise(r => { resolve = r; });
+    return {promise, resolve};
+  };
+  const started = deferred(), release = deferred();
   let refreshed = 0;
   const response = (code, data) => ({status: code, ok: code === 200, json: async () => data});
   const context = {
@@ -72,4 +77,3 @@ for (const status of [200, 401]) {
     assert.deepEqual([user?.id, accessToken, refreshToken], [2, '2', '20']);
   });
 }
-

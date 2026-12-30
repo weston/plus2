@@ -665,4 +665,3 @@ button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible,s
 @media(prefers-reduced-motion:reduce) {
  *,*::before,*::after { scroll-behavior:auto !important; transition-duration:0s !important; }
 }
-

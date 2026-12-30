@@ -38,4 +38,3 @@ export function SectionError({ label, retry }: { label: string; retry: () => voi
     <button className="text-link" onClick={retry}><RotateCcw size={14} /> Try again</button>
   </div>;
 }
-

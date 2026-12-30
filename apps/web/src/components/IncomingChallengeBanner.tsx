@@ -50,4 +50,3 @@ export function IncomingChallengeBanner() {
     </div>
   </aside>;
 }
-

@@ -144,4 +144,3 @@ export function AuthForm({ mode }: { mode: 'login' | 'register' }) {
     </section>
   </main>;
 }
-

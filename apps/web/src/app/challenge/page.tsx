@@ -159,4 +159,3 @@ function ChallengeContent() {
 export default function ChallengePage() {
   return <Suspense><ChallengeContent /></Suspense>;
 }
-

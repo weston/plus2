@@ -58,4 +58,3 @@ export function PlayerChat({ match = false }: { match?: boolean }) {
     </form> : joined && <p className="muted"><Link href="/settings" className="text-link">Link your WCA account</Link> to send messages.</p>}
   </section>;
 }
-

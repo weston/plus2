@@ -145,4 +145,3 @@ export default function MatchPage() {
     <PlayerChat match key={matchId} />
   </main>;
 }
-

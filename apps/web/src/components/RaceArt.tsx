@@ -40,4 +40,3 @@ export function RaceArt() {
     <path fill="#abb4ff" d="M363 45h4v18h-4zM356 52h18v4h-18zM115 262h3v13h-3zM110 267h13v3h-13z" />
   </svg>;
 }
-
